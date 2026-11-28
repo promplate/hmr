@@ -30,7 +30,7 @@ def main(
     drain_timeout: Annotated[float, Option(min=0, help="Seconds to drain a retired generation before closing its connections")] = 30,
 ):
     shared_module, _, shared_attr = (lifespan_shared or "").rpartition(":")
-    if lifespan_shared is not None and (not generations or not shared_module or not shared_attr):
+    if lifespan_shared is not None and (not generations or not shared_module or not shared_attr or ":" in shared_module):
         raise BadParameter("--lifespan-shared requires --generations and a module:attr callable")
     if reload:
         secho("\nWarning: The `--reload` flag is deprecated in favor of `--refresh` to avoid ambiguity.\n", fg="yellow")

@@ -351,8 +351,8 @@ class WatcherGenerationTests(GenerationCLITestCase):
 
 
 class GenerationStartupFailureTests(GenerationCLITestCase):
-    async def test_incomplete_shared_lifespan_reference_is_a_usage_error(self):
-        for reference in (":shared", "main:"):
+    async def test_malformed_shared_lifespan_reference_is_a_usage_error(self):
+        for reference in (":shared", "main:", "main:shared:extra"):
             with self.subTest(reference=reference):
                 await self.start_server(wait_started=False, lifespan_shared=reference)
                 self.assertEqual(await asyncio.wait_for(self.process.wait(), 15), 2, self.logs())

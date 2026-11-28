@@ -58,7 +58,14 @@ async def lifespan(wrapper):
     incoming.put_nowait({"type": "lifespan.startup"})
     try:
         message = await asyncio.wait_for(outgoing.get(), 5)
-        assert message["type"] == "lifespan.startup.complete"
+        assert message["type"] == "lifespan.startup.complete", message
+    except (Exception, asyncio.CancelledError):
+        # A failed startup ends the protocol. Bound cleanup if the task suppresses cancellation.
+        task.cancel()
+        cleanup = asyncio.gather(task, return_exceptions=True)
+        await asyncio.wait((cleanup,), timeout=5)
+        raise
+    try:
         yield wrapper
     finally:
         incoming.put_nowait({"type": "lifespan.shutdown"})
