@@ -5,6 +5,7 @@ import gc
 import unittest
 import weakref
 from contextlib import asynccontextmanager, suppress
+from contextvars import Context, ContextVar
 
 from asgi_hmr import HotReload
 
@@ -159,6 +160,34 @@ class CleanupRegressionTests(unittest.IsolatedAsyncioTestCase):
                 request.cancel()
                 with suppress(asyncio.CancelledError):
                     await request
+
+    async def test_forced_websocket_close_preserves_connection_context(self):
+        wrapper = HotReload(Application(), drain_timeout=0, lifespan_context=Context())
+        connection = ContextVar("connection", default="outside")
+        accepted = asyncio.Queue()
+        closes = {}
+
+        async def receive():
+            return {"type": "websocket.connect"}
+
+        async def open_socket(name):
+            connection.set(name)
+
+            async def send(message):
+                if message["type"] == "websocket.accept":
+                    accepted.put_nowait(name)
+                elif message["type"] == "websocket.close":
+                    closes[name] = (connection.get(), message["code"])
+
+            await wrapper({"type": "websocket"}, receive, send)
+
+        async with lifespan(wrapper), asyncio.timeout(5), asyncio.TaskGroup() as sockets:
+            sockets.create_task(open_socket("one"))
+            sockets.create_task(open_socket("two"))
+            await accepted.get()
+            await accepted.get()
+            await wrapper.reload(Application())
+        self.assertEqual(closes, {"one": ("one", 1012), "two": ("two", 1012)})
 
     async def test_shutdown_ack_and_task_return_share_one_deadline(self):
         # Each wait fits separately; their sum exceeds the configured deadline.

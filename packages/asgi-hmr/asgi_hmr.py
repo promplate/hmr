@@ -318,7 +318,12 @@ class HotReload:
                 async with asyncio.timeout(self.drain_timeout):
                     await generation._idle.wait()
             except TimeoutError:
-                results = await asyncio.gather(*(call.expire(self.shutdown_timeout) for call in tuple(generation._calls)), return_exceptions=True)
+                # A forced close runs the socket's send middleware, which may read request-local ContextVars.
+                expirations = []
+                for call in tuple(generation._calls):
+                    task = _create_task(call.expire(self.shutdown_timeout), name=f"hmr expire {call.kind}", context=call.task.get_context())
+                    expirations.append(task)
+                results = await asyncio.gather(*expirations, return_exceptions=True)
                 for result in results:
                     if isinstance(result, BaseException):
                         logger.error("Failed to close a connection in generation %s", generation.number, exc_info=result)
