@@ -19,6 +19,7 @@ import asyncio
 import builtins
 import json
 import os
+import signal
 from pathlib import Path
 
 import helper
@@ -87,6 +88,9 @@ def make_app(version, marker, bound):
                 if version == "fail_cleanup":
                     await send({"type": "lifespan.startup.failed", "message": "initial startup rejected"})
                     await asyncio.Future()
+                if version == "signal_on_ack":
+                    signal.raise_signal(signal.SIGTERM)
+                    await asyncio.sleep(0)  # Older Uvicorn versions handle the signal on the event loop.
                 await send({"type": "lifespan.startup.complete"})
                 message = await receive()
                 assert message["type"] == "lifespan.shutdown"
@@ -385,6 +389,14 @@ class GenerationStartupFailureTests(GenerationCLITestCase):
 
 @unittest.skipIf(sys.platform == "win32", "Windows terminate does not request graceful ASGI shutdown")
 class GenerationShutdownTests(GenerationCLITestCase):
+    async def test_signal_during_candidate_acknowledgement_closes_admission(self):
+        await self.start_server()
+        self.write_app("signal_on_ack")
+        await asyncio.wait_for(self.process.wait(), 8)
+        self.assertIn("HotReload shut down during candidate startup", self.logs())
+        self.assertEqual(self.records().count(["stop", "signal_on_ack"]), 1)
+        self.assertEqual(self.records()[-1], ["shared_stop", "shared"])
+
     async def test_initial_startup_signal_still_orders_lifespan_shutdown(self):
         self.write_app("slow")
         await self.start_server(wait_started=False)

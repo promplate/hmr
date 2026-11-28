@@ -227,6 +227,8 @@ def main(
             def handle_exit(self, sig, frame):
                 if self.force_exit and sig == SIGINT:
                     raise KeyboardInterrupt  # allow immediate shutdown on third interrupt
+                if self.started and wrapper is not None:
+                    wrapper.stop_accepting()
                 return super().handle_exit(sig, frame)
 
             async def main_loop(self):
