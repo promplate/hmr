@@ -207,7 +207,8 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
             async def failing(scope, receive, send):
                 if scope["type"] != "lifespan":
                     entered_scopes.append(scope["type"])
-                    return await first(scope, receive, send)
+                    await first(scope, receive, send)
+                    return
                 await receive()
                 scope["state"]["generation"] = first.resource
                 await send({"type": "lifespan.startup.complete"})
@@ -254,7 +255,8 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
 
         async def failing(scope, receive, send):
             if scope["type"] != "lifespan":
-                return await first(scope, receive, send)
+                await first(scope, receive, send)
+                return
             await receive()
             scope["state"]["generation"] = first.resource
             await send({"type": "lifespan.startup.complete"})
