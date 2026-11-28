@@ -458,7 +458,7 @@ class HotReload:
         if scope["type"] not in {"http", "websocket"}:
             raise ValueError(f"Unsupported ASGI scope: {scope['type']}")
         generation = self.current
-        if generation is None or self._closing:
+        if generation is None or self._shutdown_task is not None:
             raise RuntimeError("HotReload is not serving requests")
         assert generation._lifespan is not None
         failure = self._shared.failure() if self._shared is not None else None
@@ -466,6 +466,8 @@ class HotReload:
             failure = generation._lifespan.failure()
         if failure is not None:
             generation.error = failure
+        # Uvicorn can dispatch an already queued request while closing its listener.
+        if self._closing or failure is not None:
             if scope["type"] == "http":
                 await send({"type": "http.response.start", "status": 503, "headers": [(b"content-length", b"0")]})
                 await send({"type": "http.response.body", "body": b""})

@@ -198,6 +198,18 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(shared_failure=shared_failure):
                 await check(shared_failure)
 
+    async def test_stop_accepting_rejects_new_scopes_while_existing_calls_finish(self):
+        async with running(Application("one")) as (wrapper, client, ws_url, _), connect(ws_url) as existing:
+            self.assertEqual((await client.get("/")).status_code, 200)
+            wrapper.stop_accepting()
+            self.assertEqual((await client.get("/")).status_code, 503)
+            with self.assertRaises(InvalidStatus) as rejected:
+                async with connect(ws_url):
+                    self.fail("WebSocket entered a closing generation")
+            self.assertEqual(rejected.exception.response.status_code, 403)
+            await existing.send("still open")
+            self.assertEqual(json.loads(await existing.recv())["echo"], "still open")
+
     async def test_unexpected_generation_exit_rejects_scopes_and_allows_recovery(self):
         async def check(raises):
             exit_lifespan, ended = asyncio.Event(), asyncio.Event()

@@ -389,6 +389,15 @@ class GenerationStartupFailureTests(GenerationCLITestCase):
 
 @unittest.skipIf(sys.platform == "win32", "Windows terminate does not request graceful ASGI shutdown")
 class GenerationShutdownTests(GenerationCLITestCase):
+    async def test_signal_during_startup_rollback_preserves_cleanup_order(self):
+        self.write_app("fail_cleanup")
+        await self.start_server(wait_started=False, shutdown_timeout=0.05)
+        await self.until(lambda: "Application startup failed" in self.logs())
+        self.process.terminate()
+        (self.root / "release-cleanup").touch()
+        await asyncio.wait_for(self.process.wait(), 8)
+        self.assertEqual(self.records()[-2:], [["stop", "fail_cleanup"], ["shared_stop", "shared"]])
+
     async def test_signal_during_candidate_acknowledgement_closes_admission(self):
         await self.start_server()
         self.write_app("signal_on_ack")

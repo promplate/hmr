@@ -224,6 +224,21 @@ def main(
         class _Server(Server):
             should_exit = state(False, context=HMR_CONTEXT)  # noqa: FBT003
 
+            async def _serve(self, sockets=None):
+                # Uvicorn can replay SIGTERM as soon as this method returns.
+                try:
+                    await super()._serve(sockets)
+                finally:
+                    await self.finish_early_shutdown(sockets)
+
+            async def finish_early_shutdown(self, sockets=None):
+                if wrapper is None or self.force_exit:
+                    return
+                if not self.started:
+                    await wrapper.shutdown()
+                elif wrapper.current is not None:
+                    await self.shutdown(sockets)
+
             def handle_exit(self, sig, frame):
                 if self.force_exit and sig == SIGINT:
                     raise KeyboardInterrupt  # allow immediate shutdown on third interrupt
@@ -334,9 +349,8 @@ def main(
                     try:
                         try:
                             await server.serve()
-                            if wrapper is not None and wrapper.current is not None and server.started and not server.force_exit:
-                                # Uvicorn 0.24 can return after startup on SIGTERM without sending lifespan.shutdown.
-                                await server.shutdown()
+                            # Uvicorn 0.24 serves directly, without the _serve hook.
+                            await server.finish_early_shutdown()
                         finally:
                             main_loop_started.clear()
                             if wrapper is not None and not server.force_exit:
