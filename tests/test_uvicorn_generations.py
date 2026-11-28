@@ -161,7 +161,7 @@ class GenerationCLITestCase(unittest.IsolatedAsyncioTestCase):
         self.log = (self.root / "server.log").open("w+")
         self.addCleanup(self.log.close)
 
-    async def start_server(self, *, wait_started=True, drain_timeout=20, shutdown_timeout: float = 2):
+    async def start_server(self, *, wait_started=True, drain_timeout=20, shutdown_timeout: float = 2, lifespan_shared="main:shared"):
         self.process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
@@ -169,7 +169,7 @@ class GenerationCLITestCase(unittest.IsolatedAsyncioTestCase):
             "main:app",
             "--generations",
             "--lifespan-shared",
-            "main:shared",
+            lifespan_shared,
             "--host",
             "127.0.0.1",
             "--port",
@@ -351,6 +351,20 @@ class WatcherGenerationTests(GenerationCLITestCase):
 
 
 class GenerationStartupFailureTests(GenerationCLITestCase):
+    async def test_incomplete_shared_lifespan_reference_is_a_usage_error(self):
+        for reference in (":shared", "main:"):
+            with self.subTest(reference=reference):
+                await self.start_server(wait_started=False, lifespan_shared=reference)
+                self.assertEqual(await asyncio.wait_for(self.process.wait(), 15), 2, self.logs())
+
+    async def test_explicit_shared_lifespan_must_be_callable(self):
+        self.write_source("resources.py", "lifespan = None\n")
+        await self.start_server(wait_started=False, lifespan_shared="resources:lifespan")
+        await self.until(lambda: self.process.returncode is not None or ["start", "one"] in self.records())
+        self.assertEqual(self.process.returncode, 2, self.logs())
+        self.assertIn("resources:lifespan", self.logs())
+        self.assertNotIn(["start", "one"], self.records())
+
     async def test_failed_initial_startup_keeps_shared_resources_until_cleanup_returns(self):
         self.write_app("fail_cleanup")
         await self.start_server(wait_started=False, shutdown_timeout=0.05)

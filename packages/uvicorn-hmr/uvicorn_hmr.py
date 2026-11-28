@@ -29,7 +29,8 @@ def main(
     shutdown_timeout: Annotated[float, Option(min=0.001, help="Generation lifespan cleanup timeout in seconds")] = 30,
     drain_timeout: Annotated[float, Option(min=0, help="Seconds to drain a retired generation before closing its connections")] = 30,
 ):
-    if lifespan_shared is not None and (not generations or ":" not in lifespan_shared):
+    shared_module, _, shared_attr = (lifespan_shared or "").rpartition(":")
+    if lifespan_shared is not None and (not generations or not shared_module or not shared_attr):
         raise BadParameter("--lifespan-shared requires --generations and a module:attr callable")
     if reload:
         secho("\nWarning: The `--reload` flag is deprecated in favor of `--refresh` to avoid ambiguity.\n", fg="yellow")
@@ -300,8 +301,9 @@ def main(
 
                 shared = None
                 if lifespan_shared:
-                    shared_module, shared_attr = lifespan_shared.rsplit(":", 1)
                     shared = getattr(import_module(shared_module), shared_attr)
+                    if not isinstance(shared, Callable):
+                        raise BadParameter(f"{lifespan_shared} must be an ASGI lifespan callable", param_hint="--lifespan-shared")
                 wrapper = HotReload(
                     reloader.app,
                     lifespan_shared=shared,
