@@ -12,12 +12,14 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pytest>=9.1.1,<10"]
+dev = ["httpx>=0.28,<1", "pytest>=9.1.1,<10", "websockets>=14,<17"]
 
 [tool.uv.workspace]
 members = ["examples/*", "packages/*"]
 
 [tool.uv.sources]
+# Prototype core; replace with a released hmr requirement after the companion PR.
+hmr = { git = "https://github.com/promplate/pyth-on-line", rev = "dca5fabc89ccab6c465f4c3e89e5913170dc0984", subdirectory = "packages/hmr" }
 uvicorn-hmr = { workspace = true }
 fastapi-reloader = { workspace = true }
 mcp-hmr = { workspace = true }

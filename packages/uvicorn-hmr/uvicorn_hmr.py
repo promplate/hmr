@@ -1,12 +1,18 @@
 import sys
 from collections.abc import Callable
+from enum import StrEnum
 from pathlib import Path
 from time import time
 from typing import TYPE_CHECKING, Annotated, override
 
-from typer import Argument, Option, Typer, secho
+from typer import Argument, BadParameter, Option, Typer, secho
 
 app = Typer(help="Hot Module Replacement for Uvicorn", add_completion=False, pretty_exceptions_enable=False, rich_markup_mode="markdown")
+
+
+class GenerationLifespan(StrEnum):
+    on = "on"
+    off = "off"
 
 
 @app.command(no_args_is_help=True)
@@ -21,14 +27,26 @@ def main(
     refresh: Annotated[bool, Option("--refresh", help="Enable automatic browser page refreshing with `fastapi-reloader` (requires installation)")] = False,  # noqa: FBT002
     clear: Annotated[bool, Option("--clear", help="Clear the terminal before restarting the server")] = False,  # noqa: FBT002
     reload: Annotated[bool, Option("--reload", hidden=True)] = False,  # noqa: FBT002
+    generations: Annotated[bool, Option("--generations", help="Keep the server alive and drain old application generations")] = False,  # noqa: FBT002
+    lifespan_shared: Annotated[str | None, Option(help="Shared ASGI lifespan app (module:attribute), started once with --generations")] = None,
+    generation_lifespan: Annotated[GenerationLifespan, Option(help="Require per-generation ASGI lifespan, or explicitly disable it")] = GenerationLifespan.on,
+    startup_timeout: Annotated[float, Option(min=0.001, help="Generation/shared lifespan startup timeout in seconds")] = 10,
+    shutdown_timeout: Annotated[float, Option(min=0.001, help="Generation/shared lifespan shutdown timeout in seconds")] = 10,
+    drain_timeout: Annotated[float, Option(min=0.001, help="Seconds for retired scopes to finish before closing WebSockets with 1012")] = 30,
 ):
+    if lifespan_shared and not generations:
+        raise BadParameter("--lifespan-shared requires --generations")
+    if lifespan_shared and (":" not in lifespan_shared or not all(lifespan_shared.split(":", 1))):
+        raise BadParameter("--lifespan-shared must be module:attribute")
     if reload:
         secho("\nWarning: The `--reload` flag is deprecated in favor of `--refresh` to avoid ambiguity.\n", fg="yellow")
         refresh = reload  # For backward compatibility, map reload to refresh
+    if generations and refresh:
+        raise BadParameter("--generations cannot be combined with --refresh or --reload: fastapi-reloader does not preserve lifespan state")
     if ":" not in slug:
         secho("Invalid slug: ", fg="red", nl=False)
         secho(slug, fg="yellow")
-        exit(1)
+        sys.exit(1)
     module, attr = slug.split(":")
 
     fragment = module.replace(".", "/")
@@ -42,7 +60,7 @@ def main(
         secho("Module", fg="red", nl=False)
         secho(f" {module} ", fg="yellow", nl=False)
         secho("not found.", fg="red")
-        exit(1)
+        sys.exit(1)
 
     file = file.resolve()
 
@@ -52,8 +70,8 @@ def main(
             fg="red",
         )
 
-    from asyncio import FIRST_COMPLETED, CancelledError, Event, Future, ensure_future, run, sleep, wait
-    from contextlib import suppress
+    from asyncio import FIRST_COMPLETED, CancelledError, Event, Future, Lock, current_task, ensure_future, gather, run, sleep, wait
+    from contextlib import contextmanager, suppress
     from functools import cache, wraps
     from importlib import import_module
     from logging import getLogger
@@ -65,6 +83,19 @@ def main(
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
     from reactivity.hmr.utils import on_dispose
 
+    if TYPE_CHECKING or generations:
+        from reactivity.hmr.asgi import GenerationApp
+
+    @contextmanager
+    def report_errors(error_filter):
+        # ErrorFilter also suppresses BaseException; cancellation must reach the
+        # lifespan manager so an unfinished candidate cannot outlive shutdown.
+        try:
+            yield
+        except Exception:
+            with error_filter:
+                raise
+
     cwd = str(Path.cwd())
     if cwd not in sys.path:
         sys.path.insert(0, cwd)
@@ -75,25 +106,71 @@ def main(
             self._ignored_paths = [Path(p).resolve() for p in self.excludes]
             self.error_filter.exclude_filenames.add(__file__)  # exclude error stacks within this file
             self.ready = Event()
+            self.reload_idle = Event()
+            self.reload_idle.set()
+            self._reload_lock = Lock()
+            self._reload_tasks = set()
+            self._stopping = False
+            self._watch_stop = Event()
             self._run = HMR_CONTEXT.async_derived(self.__run)
 
         async def __run(self):
-            nonlocal need_restart
+            task = current_task()
+            assert task is not None
+            self._reload_tasks.add(task)
+            self.reload_idle.clear()
+            try:
+                # AsyncDerived may schedule another recomputation while the
+                # previous startup awaits. Serialize loading and publication too.
+                async with self._reload_lock:
+                    if not self._stopping:
+                        await self.__reload()
+                return self.app
+            finally:
+                self._reload_tasks.discard(task)
+                if not self._reload_tasks:
+                    self.reload_idle.set()
+
+        async def __reload(self):
+            nonlocal need_restart, generation_app
             if server:
-                logger.warning("Application '%s' has changed. Restarting server...", slug)
-                self.ready.clear()
                 await main_loop_started.wait()
-                need_restart = True  # serve again once this reload-driven shutdown finishes
-                server.should_exit = True
-                await finish.wait()
-            with self.error_filter:
-                self.app = getattr(import_module(module), attr)
+                with HMR_CONTEXT.leaf.untrack():
+                    if server.should_exit:
+                        return
+                if generations:
+                    logger.warning("Application '%s' has changed. Starting a new generation...", slug)
+                else:
+                    logger.warning("Application '%s' has changed. Restarting server...", slug)
+                    self.ready.clear()
+                    need_restart = True  # serve again once this reload-driven shutdown finishes
+                    server.should_exit = True
+                    await finish.wait()
+            with report_errors(self.error_filter):
+                candidate = getattr(import_module(module), attr)
                 if refresh:
-                    self.app = _try_patch(self.app)
+                    candidate = _try_patch(candidate)
+                if generations:
+                    if generation_app is None:
+                        shared = None
+                        if lifespan_shared:
+                            shared_module, shared_attr = lifespan_shared.split(":", 1)
+                            shared = getattr(import_module(shared_module), shared_attr)
+                        generation_app = GenerationApp(
+                            candidate,
+                            lifespan_shared=shared,
+                            lifespan=generation_lifespan.value,
+                            startup_timeout=startup_timeout,
+                            shutdown_timeout=shutdown_timeout,
+                            drain_timeout=drain_timeout,
+                        )
+                    else:
+                        await generation_app.reload(candidate)
+                        logger.info("Application generation replaced; draining previous scopes.")
+                self.app = candidate
                 watched_paths = [Path(p).resolve() for p in self.includes]  # noqa: ASYNC240
                 if all(is_relative_to_any(path, self._ignored_paths) or not is_relative_to_any(path, watched_paths) for path in ReactiveModule.instances):
                     logger.error("No files to watch for changes. The server will never reload.")
-            return self.app
 
         async def run(self):
             while True:
@@ -115,7 +192,7 @@ def main(
                 self.entry,
                 *self.includes,
                 watch_filter=lambda change, path: priming or watch_filter(change, path),
-                stop_event=self._stop_event,
+                stop_event=self._watch_stop,
                 yield_on_timeout=True,
                 rust_timeout=100,
             )
@@ -136,13 +213,19 @@ def main(
             return self
 
         async def __aexit__(self, *_):
-            self.stop_watching()
+            self._stopping = True
+            self._watch_stop.set()
+            self.__run_effect.dispose()
+            self._run.dispose()
             self.__reloader_task.cancel()
+            tasks = tuple(self._reload_tasks)
+            for task in tasks:
+                task.cancel()
             try:
                 with suppress(CancelledError):
                     await self.__reloader_task
             finally:
-                self.__run_effect.dispose()
+                await gather(*tasks, return_exceptions=True)
                 await self.__watcher.aclose()
 
         async def start_watching(self):
@@ -154,6 +237,10 @@ def main(
             async for events in self.__watcher:
                 if events:
                     await main_loop_started.wait()
+                    if generations:
+                        # Keep observing filesystem edits, but apply each batch
+                        # after candidate startup. Existing traffic keeps flowing.
+                        await self.reload_idle.wait()
                     self.on_events(events)
 
         @override
@@ -231,6 +318,7 @@ def main(
     logger = getLogger("uvicorn.error")
 
     need_restart = True
+    generation_app = None
     server = None
     finish = Event()
 
@@ -240,10 +328,12 @@ def main(
         async with Reloader() as reloader:
             while need_restart:
                 need_restart = False
-                with reloader.error_filter:
+                with report_errors(reloader.error_filter):
                     await reloader.ready.wait()
                     _Server, Config = lazy_import_from_uvicorn()  # noqa: N806
-                    server = _Server(Config(reloader.app, host, port, env_file=env_file, log_level=log_level))
+                    server_app = generation_app if generations else reloader.app
+                    assert server_app is not None
+                    server = _Server(Config(server_app, host, port, env_file=env_file, log_level=log_level))
                     try:
                         await server.serve()
                         main_loop_started.clear()
@@ -254,9 +344,10 @@ def main(
                         finish.clear()
                         server = None
 
-    run(main())
-
-    __load.method = original_load
+    try:
+        run(main())
+    finally:
+        __load.method = original_load
 
 
 def _display_path(path: str | Path):
