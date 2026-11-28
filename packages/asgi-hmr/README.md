@@ -46,12 +46,12 @@ exception is never treated as "lifespan unsupported".
 when all calls have returned and the lifespan task has ended. Shutdown errors
 remain visible through `error`.
 
-At the drain deadline, accepted WebSockets receive close code **1012** and
-remaining calls are canceled. An unaccepted WebSocket follows ASGI's HTTP 403
-rejection semantics. Sends are serialized to avoid racing a close; response
-bodies are never buffered. Cancellation never inserts a successful final HTTP
-body: Uvicorn aborts an unfinished SSE response, which the client recognizes as
-an incomplete HTTP response.
+At the drain deadline, the wrapper attempts to close accepted WebSockets with
+code **1012** and cancels remaining calls. A stalled send or disconnected peer
+can prevent delivery of the close frame. A close before acceptance follows
+ASGI's HTTP 403 rejection semantics. The wrapper serializes sends and forwards
+response bodies without buffering. If cancellation interrupts an SSE response,
+Uvicorn aborts the connection and the client sees an incomplete HTTP response.
 
 Cancellation is cooperative. Tasks which ignore it retain their generation
 resources until they actually return, with a diagnostic. Synchronous blocking
@@ -74,11 +74,13 @@ from an existing FastAPI lifespan.
 
 ```python
 async def shared_lifespan(scope, receive, send):
-    assert (await receive())["type"] == "lifespan.startup"
+    message = await receive()
+    assert message["type"] == "lifespan.startup"
     async with open_database_pool() as pool:
         scope["state"]["database"] = pool
         await send({"type": "lifespan.startup.complete"})
-        assert (await receive())["type"] == "lifespan.shutdown"
+        message = await receive()
+        assert message["type"] == "lifespan.shutdown"
     await send({"type": "lifespan.shutdown.complete"})
 ```
 

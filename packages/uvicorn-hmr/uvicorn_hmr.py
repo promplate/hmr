@@ -19,14 +19,15 @@ def main(
     port: int = 8000,
     env_file: Path | None = None,
     log_level: str | None = "info",
-    generations: Annotated[bool, Option("--generations", help="Experimental: swap ASGI applications and drain old connections without restarting Uvicorn")] = False,  # noqa: FBT002
+    refresh: Annotated[bool, Option("--refresh", help="Enable automatic browser page refreshing with `fastapi-reloader` (requires installation)")] = False,  # noqa: FBT002
+    clear: Annotated[bool, Option("--clear", help="Clear the terminal before restarting the server")] = False,  # noqa: FBT002
+    reload: Annotated[bool, Option("--reload", hidden=True)] = False,  # noqa: FBT002
+    *,
+    generations: Annotated[bool, Option("--generations", help="Experimental: swap ASGI applications and drain old connections without restarting Uvicorn")] = False,
     lifespan_shared: Annotated[str | None, Option(help="ASGI lifespan callable (module:attr) started once with --generations")] = None,
     startup_timeout: Annotated[float, Option(min=0.001, help="Generation lifespan startup timeout in seconds")] = 30,
     shutdown_timeout: Annotated[float, Option(min=0.001, help="Generation lifespan cleanup timeout in seconds")] = 30,
     drain_timeout: Annotated[float, Option(min=0, help="Seconds to drain a retired generation before closing its connections")] = 30,
-    refresh: Annotated[bool, Option("--refresh", help="Enable automatic browser page refreshing with `fastapi-reloader` (requires installation)")] = False,  # noqa: FBT002
-    clear: Annotated[bool, Option("--clear", help="Clear the terminal before restarting the server")] = False,  # noqa: FBT002
-    reload: Annotated[bool, Option("--reload", hidden=True)] = False,  # noqa: FBT002
 ):
     if lifespan_shared is not None and (not generations or ":" not in lifespan_shared):
         raise BadParameter("--lifespan-shared requires --generations and a module:attr callable")
@@ -311,6 +312,9 @@ def main(
                     )
                     try:
                         await server.serve()
+                        if wrapper is not None and wrapper.current is not None and server.started and not server.force_exit:
+                            # Uvicorn 0.24 can return after startup on SIGTERM without sending lifespan.shutdown.
+                            await server.shutdown()
                         main_loop_started.clear()
                     except KeyboardInterrupt:
                         break

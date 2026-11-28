@@ -46,7 +46,8 @@ class Application:
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
-            assert (await receive())["type"] == "lifespan.startup"
+            message = await receive()
+            assert message["type"] == "lifespan.startup"
             self.startups += 1
             self.starting.set()
             scope["state"]["generation"] = self.resource
@@ -59,14 +60,16 @@ class Application:
                 if self.startup == "blocked":
                     await asyncio.Event().wait()
                 await send({"type": "lifespan.startup.complete"})
-                assert (await receive())["type"] == "lifespan.shutdown"
+                message = await receive()
+                assert message["type"] == "lifespan.shutdown"
                 self.shutdowns += 1
                 await send({"type": "lifespan.shutdown.complete"})
             finally:
                 self.resource["closed"] = True
                 self.finished.set()
         elif scope["type"] == "websocket":
-            assert (await receive())["type"] == "websocket.connect"
+            message = await receive()
+            assert message["type"] == "websocket.connect"
             await send({"type": "websocket.accept"})
             while (message := await receive())["type"] != "websocket.disconnect":
                 await send({"type": "websocket.send", "text": json.dumps({**self.payload(scope), "echo": message["text"]})})
@@ -94,12 +97,14 @@ class SharedLifespan:
         self.startups = self.shutdowns = 0
 
     async def __call__(self, scope, receive, send):
-        assert (await receive())["type"] == "lifespan.startup"
+        message = await receive()
+        assert message["type"] == "lifespan.startup"
         self.startups += 1
         scope["state"]["shared"] = self.resource
         try:
             await send({"type": "lifespan.startup.complete"})
-            assert (await receive())["type"] == "lifespan.shutdown"
+            message = await receive()
+            assert message["type"] == "lifespan.shutdown"
             self.shutdowns += 1
             await send({"type": "lifespan.shutdown.complete"})
         finally:
@@ -300,6 +305,23 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
                 await websocket.send("after recovery")
                 self.assertEqual(json.loads(await websocket.recv())["version"], "one")
             await asyncio.wait_for(old.closed.wait(), 5)
+
+    async def test_failed_start_reports_a_separate_cleanup_error(self):
+        async def candidate(_scope, receive, send):
+            await receive()
+            await send({"type": "lifespan.startup.failed", "message": "candidate rejected"})
+            try:
+                await asyncio.Event().wait()
+            finally:
+                raise RuntimeError("rollback failed")
+
+        async with running(Application("one")) as (wrapper, client, _, _):
+            with self.assertLogs("asgi_hmr", "ERROR") as logs:
+                with self.assertRaisesRegex(LifespanError, "candidate rejected"):
+                    await wrapper.reload(candidate)
+                await eventually(lambda: not wrapper.retired)
+            self.assertIn("RuntimeError: rollback failed", "\n".join(logs.output))
+            self.assertEqual((await client.get("/")).json()["version"], "one")
 
     async def test_two_retired_generations_drain_in_connection_close_order(self):
         apps = [Application(version) for version in ("one", "two", "three")]

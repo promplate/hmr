@@ -45,11 +45,13 @@ on_dispose(lambda version=VERSION: record("module_dispose", version))
 async def shared(scope, receive, send):
     resource = {"closed": False}
     scope["state"]["shared"] = resource
-    assert (await receive())["type"] == "lifespan.startup"
+    message = await receive()
+    assert message["type"] == "lifespan.startup"
     record("shared_start", "shared")
     try:
         await send({"type": "lifespan.startup.complete"})
-        assert (await receive())["type"] == "lifespan.shutdown"
+        message = await receive()
+        assert message["type"] == "lifespan.shutdown"
     finally:
         resource["closed"] = True
         record("shared_stop", "shared")
@@ -72,7 +74,8 @@ def make_app(version, marker, bound):
 
     async def app(scope, receive, send):
         if scope["type"] == "lifespan":
-            assert (await receive())["type"] == "lifespan.startup"
+            message = await receive()
+            assert message["type"] == "lifespan.startup"
             record("start", version)
             try:
                 if version == "slow":
@@ -82,7 +85,8 @@ def make_app(version, marker, bound):
                     await send({"type": "lifespan.startup.failed", "message": "candidate rejected"})
                     return
                 await send({"type": "lifespan.startup.complete"})
-                assert (await receive())["type"] == "lifespan.shutdown"
+                message = await receive()
+                assert message["type"] == "lifespan.shutdown"
             finally:
                 resource["closed"] = True
                 record("stop", version)
@@ -125,7 +129,7 @@ class WatcherGenerationTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.write_app("one")
-        (self.root / "helper.py").write_text('def value(captured="h1"): return captured\n')
+        self.write_source("helper.py", 'def value(captured="h1"): return captured\n')
         self.log = (self.root / "server.log").open("w+")
         self.addCleanup(self.log.close)
         self.process = await asyncio.create_subprocess_exec(
@@ -174,7 +178,15 @@ class WatcherGenerationTests(unittest.IsolatedAsyncioTestCase):
             return result
 
     def write_app(self, version):
-        (self.root / "main.py").write_text(APP.replace("__VERSION__", version))
+        self.write_source("main.py", APP.replace("__VERSION__", version))
+
+    def write_source(self, name, source):
+        path = self.root / name
+        previous = int(path.stat().st_mtime) if path.exists() else None
+        path.write_text(source)
+        if previous is not None and int(path.stat().st_mtime) <= previous:
+            # Polling watchers compare modification times in whole seconds.
+            os.utime(path, (previous + 1, previous + 1))
 
     async def response(self, version):
         async with asyncio.timeout(15):
@@ -245,7 +257,7 @@ class WatcherGenerationTests(unittest.IsolatedAsyncioTestCase):
 
             self.write_app("four")
             await self.response("four")
-            (self.root / "helper.py").write_text('def value(captured="h2"): return captured\n')
+            self.write_source("helper.py", 'def value(captured="h2"): return captured\n')
             await self.until(lambda: self.logs().count("Starting a new generation") >= 5)
             async with asyncio.timeout(10):
                 while (await self.response("four"))["helper_captured"] != "h2":  # noqa: ASYNC110 - polling a separate process

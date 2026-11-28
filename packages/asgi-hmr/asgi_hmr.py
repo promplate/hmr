@@ -122,8 +122,10 @@ class _Lifespan:
             if self.task.done():
                 self.result()
                 raise LifespanError("Application lifespan exited before shutdown")
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + timeout
             await self.exchange("shutdown", timeout)
-            done, _ = await asyncio.wait((self.task,), timeout=timeout)
+            done, _ = await asyncio.wait((self.task,), timeout=max(0, deadline - loop.time()))
             if not done:
                 raise TimeoutError(f"ASGI lifespan did not return after shutdown within {timeout:g}s")
             self.result()
@@ -233,15 +235,15 @@ class HotReload:
         self._started = False
         self._closing = False
         self._shutdown_task: asyncio.Task | None = None
-        self._cleanup_errors: list[BaseException] = []
+        self._cleanup_errors: list[str] = []
 
     @property
     def retired(self):
         return tuple(sorted(self._retired, key=lambda generation: generation.number))
 
-    def _schedule(self, generation: Generation, *, failed_start=False):
+    def _schedule(self, generation: Generation, *, startup_error: BaseException | None = None):
         self._retired.add(generation)
-        task = _create_task(self._drain(generation, failed_start=failed_start), name=f"hmr drain {generation.number}")
+        task = _create_task(self._drain(generation, startup_error=startup_error), name=f"hmr drain {generation.number}")
         self._drains.add(task)
         task.add_done_callback(self._drains.discard)
 
@@ -251,9 +253,9 @@ class HotReload:
         lifecycle = generation._lifespan = _Lifespan(app, self._scope, generation.state)
         try:
             await lifecycle.start(self.startup_timeout)
-        except BaseException:
+        except BaseException as error:
             # Cleanup stays tracked even if broken user code ignores cancellation.
-            self._schedule(generation, failed_start=True)
+            self._schedule(generation, startup_error=error)
             if not await lifecycle.cancel(self.shutdown_timeout):
                 logger.exception("Failed generation %s ignored cancellation; retaining its lifespan", generation.number)
             raise
@@ -273,21 +275,26 @@ class HotReload:
             self._schedule(previous)
             return generation
 
-    async def _drain(self, generation: Generation, *, failed_start=False):
+    async def _drain(self, generation: Generation, *, startup_error: BaseException | None = None):
         lifecycle = generation._lifespan
         assert lifecycle is not None and lifecycle.task is not None
         try:
-            if failed_start:
+            if startup_error is not None:
                 # Cancellation already requested by _prepare; never start a failed
                 # app's shutdown protocol or release shared resources underneath it.
-                with suppress(asyncio.CancelledError, Exception):
-                    await lifecycle.task
+                await asyncio.wait((lifecycle.task,))
+                cleanup_error = None if lifecycle.task.cancelled() else lifecycle.task.exception()
+                if cleanup_error is not None and cleanup_error is not startup_error:
+                    raise cleanup_error
                 return
             try:
                 async with asyncio.timeout(self.drain_timeout):
                     await generation._idle.wait()
             except TimeoutError:
-                await asyncio.gather(*(call.expire(self.shutdown_timeout) for call in tuple(generation._calls)))
+                results = await asyncio.gather(*(call.expire(self.shutdown_timeout) for call in tuple(generation._calls)), return_exceptions=True)
+                for result in results:
+                    if isinstance(result, BaseException):
+                        logger.error("Failed to close a connection in generation %s", generation.number, exc_info=result)
                 try:
                     async with asyncio.timeout(self.shutdown_timeout):
                         await generation._idle.wait()
@@ -297,7 +304,7 @@ class HotReload:
             await lifecycle.finish(self.shutdown_timeout)
         except Exception as error:
             generation.error = error
-            self._cleanup_errors.append(error)
+            self._cleanup_errors.append(str(error))
             logger.exception("Generation %s lifespan shutdown failed", generation.number)
         finally:
             # A server cancellation must not pretend live scopes have drained.
@@ -328,7 +335,7 @@ class HotReload:
                 with suppress(asyncio.CancelledError, Exception):
                     await self._shared.task
         if self._cleanup_errors:
-            raise LifespanError("; ".join(map(str, self._cleanup_errors)))
+            raise LifespanError("; ".join(self._cleanup_errors))
 
     async def _lifespan(self, scope: Scope, receive: Receive, send: Send):
         if self._started:

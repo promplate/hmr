@@ -94,8 +94,8 @@ not overlap into this explicit shared lifecycle. State is shallow-copied from
 shared lifespan to generation lifespan, then to each request.
 
 `--startup-timeout`, `--shutdown-timeout` and `--drain-timeout` default to 30
-seconds. The drain deadline closes accepted WebSockets with 1012 and cancels
-unfinished HTTP streams. It also bounds Uvicorn's final graceful request wait,
+seconds. At the drain deadline, the wrapper attempts a 1012 WebSocket close and
+cancels unfinished HTTP streams. The deadline also bounds Uvicorn's final graceful request wait,
 rounded up to whole seconds. Cancellation must be cooperative. `--refresh`
 still explicitly asks browser clients to refresh after a successful swap.
 
