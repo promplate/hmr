@@ -1,0 +1,405 @@
+"""An asyncio ASGI3 application switcher, independent of the protocol server.
+
+Generations own application calls and lifespans, not Python module namespaces.
+Module globals, monkey patches and ``on_dispose`` remain process-wide HMR state.
+Applications must support lifespan and cooperate with cancellation. A task which
+ignores cancellation keeps its generation's resources alive until it returns.
+"""
+
+# Internal lifecycle objects share ownership fields; protocol timeout arguments
+# bound handshakes without implicitly awaiting cancellation-resistant tasks.
+# ruff: noqa: ASYNC109, SLF001
+
+import asyncio
+from collections.abc import Awaitable, Callable, Coroutine, MutableMapping
+from contextlib import suppress
+from contextvars import copy_context
+from dataclasses import dataclass, field
+from logging import getLogger
+from math import isfinite
+from typing import Any
+
+from reactivity.context import Context
+from reactivity.hmr.core import HMR_CONTEXT
+
+type Scope = MutableMapping[str, Any]
+type Message = MutableMapping[str, Any]
+type Receive = Callable[[], Awaitable[Message]]
+type Send = Callable[[Message], Awaitable[None]]
+type ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
+
+logger = getLogger(__name__)
+
+
+def _create_task(coroutine: Coroutine, *, name: str):
+    # Reload is usually evaluated inside an AsyncDerived. A copied ContextVar
+    # still points at its mutable dependency stack; lifespans must not inherit it.
+    context = copy_context()
+    context.run(HMR_CONTEXT.async_execution_context.set, Context([], [], HMR_CONTEXT.async_execution_context))
+    return asyncio.create_task(coroutine, name=name, context=context)
+
+
+class LifespanError(RuntimeError):
+    """An application failed or did not complete a lifespan handshake."""
+
+
+class _Lifespan:
+    def __init__(self, app: ASGIApp, scope: Scope, state: dict[str, Any]):
+        self.app = app
+        self.scope = {**scope, "state": state}
+        self.incoming: asyncio.Queue[Message] = asyncio.Queue(1)
+        self.outgoing: asyncio.Queue[Message] = asyncio.Queue(1)
+        self.task: asyncio.Task[None] | None = None
+        self.phase = "startup"
+        self.started = False
+        self.stopping = False
+
+    def done(self, task: asyncio.Task):
+        error = None if task.cancelled() else task.exception()
+        if self.started and not self.stopping:
+            logger.error("Application lifespan exited while serving requests", exc_info=(type(error), error, error.__traceback__) if error else None)
+
+    def result(self):
+        assert self.task is not None
+        if self.task.cancelled():
+            raise LifespanError("Application lifespan was cancelled")
+        return self.task.result()
+
+    async def send(self, message: Message):
+        if message["type"] not in {f"lifespan.{self.phase}.complete", f"lifespan.{self.phase}.failed"}:
+            raise LifespanError(f"Unexpected lifespan message: {message['type']}")
+        await self.outgoing.put(message)
+
+    async def exchange(self, phase: str, timeout: float):
+        assert self.task is not None
+        self.phase = phase
+        self.incoming.put_nowait({"type": f"lifespan.{phase}"})
+        response = _create_task(self.outgoing.get(), name="hmr lifespan response")
+        try:
+            done, _ = await asyncio.wait((response, self.task), timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            if response not in done:
+                if self.task in done:
+                    self.result()
+                    raise LifespanError(f"Application exited before lifespan.{phase}.complete")
+                raise TimeoutError(f"ASGI lifespan {phase} exceeded {timeout:g}s")
+            message = response.result()
+            if message["type"] != f"lifespan.{phase}.complete":
+                raise LifespanError(message.get("message") or f"ASGI lifespan {phase} failed")
+            if phase == "startup" and self.task.done():
+                self.result()
+                raise LifespanError("Application exited immediately after lifespan startup")
+        finally:
+            response.cancel()
+            with suppress(asyncio.CancelledError):
+                await response
+
+    async def run(self):
+        # Evaluate the callable inside its owned task, including synchronous
+        # failures from a malformed app binding or a callable returning an awaitable.
+        await self.app(self.scope, self.incoming.get, self.send)
+
+    async def start(self, timeout: float):
+        self.task = _create_task(self.run(), name="hmr lifespan")
+        self.task.add_done_callback(self.done)
+        await self.exchange("startup", timeout)
+        self.started = True
+
+    async def cancel(self, timeout: float):
+        """Request cancellation without wait_for's unbounded cancellation wait."""
+        self.stopping = True
+        assert self.task is not None
+        self.task.cancel()
+        done, _ = await asyncio.wait((self.task,), timeout=timeout)
+        if done:
+            with suppress(asyncio.CancelledError, Exception):
+                self.task.result()
+        return bool(done)
+
+    async def finish(self, timeout: float):
+        self.stopping = True
+        assert self.task is not None
+        try:
+            if self.task.done():
+                self.result()
+                raise LifespanError("Application lifespan exited before shutdown")
+            await self.exchange("shutdown", timeout)
+            done, _ = await asyncio.wait((self.task,), timeout=timeout)
+            if not done:
+                raise TimeoutError(f"ASGI lifespan did not return after shutdown within {timeout:g}s")
+            self.result()
+        except BaseException:
+            if not await self.cancel(timeout):
+                logger.exception("Lifespan ignored cancellation; retaining its resources until it returns")
+                with suppress(asyncio.CancelledError, Exception):
+                    await self.task
+            raise
+
+
+@dataclass(eq=False)
+class _Call:
+    task: asyncio.Task
+    kind: str
+    send_raw: Send
+    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    closed: bool = False
+    expired: bool = False
+    finished: bool = False
+
+    async def send(self, message: Message):
+        async with self.send_lock:
+            if self.expired or (self.kind == "websocket" and self.closed):
+                raise OSError("ASGI generation has expired")
+            if message["type"] == "websocket.close":
+                self.closed = True
+            await self.send_raw(message)
+
+    async def expire(self, timeout: float):
+        if self.finished:
+            return
+        self.expired = True
+        try:
+            if self.kind == "websocket":
+                async with asyncio.timeout(timeout), self.send_lock:
+                    if not self.closed:
+                        self.closed = True
+                        await self.send_raw({"type": "websocket.close", "code": 1012})
+        except (TimeoutError, OSError, RuntimeError):
+            # The peer may already be gone, or a send may be backpressured.
+            pass
+        finally:
+            if not self.finished:
+                self.task.cancel()
+
+
+@dataclass(eq=False)
+class Generation:
+    """One app object and the scopes which have already selected it."""
+
+    number: int
+    app: ASGIApp
+    state: dict[str, Any]
+    closed: asyncio.Event = field(default_factory=asyncio.Event)
+    error: BaseException | None = None
+    _calls: set[_Call] = field(default_factory=set, repr=False)
+    _idle: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    _lifespan: _Lifespan | None = field(default=None, repr=False)
+
+    def __post_init__(self):
+        self._idle.set()
+
+    @property
+    def active(self):
+        return len(self._calls)
+
+
+class HotReload:
+    """Keep a stable ASGI app while replacing its request generations.
+
+    The app's ordinary lifespan runs for every generation. ``lifespan_shared``
+    is an optional separate ASGI lifespan app, started once for this wrapper's
+    event loop and stopped after every generation. Its state is shallow-copied
+    into each generation; request state is a shallow copy of that generation.
+
+    A successful ``reload`` returns after startup and the pointer swap, without
+    waiting for the old generation to drain. Startup failure leaves the current
+    app pointer unchanged, but cannot undo Python imports or global side effects.
+    """
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        lifespan_shared: ASGIApp | None = None,
+        startup_timeout: float = 30.0,
+        shutdown_timeout: float = 30.0,
+        drain_timeout: float = 30.0,
+    ):
+        if not all(isfinite(value) and value > 0 for value in (startup_timeout, shutdown_timeout)) or not isfinite(drain_timeout) or drain_timeout < 0:
+            raise ValueError("Lifespan timeouts must be finite and positive; drain_timeout must be finite and nonnegative")
+        self.app = app
+        self.lifespan_shared = lifespan_shared
+        self.startup_timeout = startup_timeout
+        self.shutdown_timeout = shutdown_timeout
+        self.drain_timeout = drain_timeout
+        self.current: Generation | None = None
+        self._retired: set[Generation] = set()
+        self._drains: set[asyncio.Task] = set()
+        self._lock = asyncio.Lock()
+        self._shared: _Lifespan | None = None
+        self._shared_started = False
+        self._shared_state: dict[str, Any] = {}
+        self._scope: Scope = {}
+        self._sequence = 0
+        self._started = False
+        self._closing = False
+        self._shutdown_task: asyncio.Task | None = None
+        self._cleanup_errors: list[BaseException] = []
+
+    @property
+    def retired(self):
+        return tuple(sorted(self._retired, key=lambda generation: generation.number))
+
+    def _schedule(self, generation: Generation, *, failed_start=False):
+        self._retired.add(generation)
+        task = _create_task(self._drain(generation, failed_start=failed_start), name=f"hmr drain {generation.number}")
+        self._drains.add(task)
+        task.add_done_callback(self._drains.discard)
+
+    async def _prepare(self, app: ASGIApp):
+        self._sequence += 1
+        generation = Generation(self._sequence, app, self._shared_state.copy())
+        lifecycle = generation._lifespan = _Lifespan(app, self._scope, generation.state)
+        try:
+            await lifecycle.start(self.startup_timeout)
+        except BaseException:
+            # Cleanup stays tracked even if broken user code ignores cancellation.
+            self._schedule(generation, failed_start=True)
+            if not await lifecycle.cancel(self.shutdown_timeout):
+                logger.exception("Failed generation %s ignored cancellation; retaining its lifespan", generation.number)
+            raise
+        return generation
+
+    async def reload(self, app: ASGIApp):
+        """Start a candidate, then atomically select it for future scopes."""
+        async with self._lock:
+            if self._closing or self.current is None:
+                raise RuntimeError("HotReload is not serving requests")
+            generation = await self._prepare(app)
+            if self._closing:
+                self._schedule(generation)
+                raise RuntimeError("HotReload shut down during candidate startup")
+            previous, self.current = self.current, generation
+            self.app = app
+            self._schedule(previous)
+            return generation
+
+    async def _drain(self, generation: Generation, *, failed_start=False):
+        lifecycle = generation._lifespan
+        assert lifecycle is not None and lifecycle.task is not None
+        try:
+            if failed_start:
+                # Cancellation already requested by _prepare; never start a failed
+                # app's shutdown protocol or release shared resources underneath it.
+                with suppress(asyncio.CancelledError, Exception):
+                    await lifecycle.task
+                return
+            try:
+                async with asyncio.timeout(self.drain_timeout):
+                    await generation._idle.wait()
+            except TimeoutError:
+                await asyncio.gather(*(call.expire(self.shutdown_timeout) for call in tuple(generation._calls)))
+                try:
+                    async with asyncio.timeout(self.shutdown_timeout):
+                        await generation._idle.wait()
+                except TimeoutError:
+                    logger.exception("Generation %s ignored cancellation; retaining resources for %s active scopes", generation.number, generation.active)
+                    await generation._idle.wait()
+            await lifecycle.finish(self.shutdown_timeout)
+        except Exception as error:
+            generation.error = error
+            self._cleanup_errors.append(error)
+            logger.exception("Generation %s lifespan shutdown failed", generation.number)
+        finally:
+            # A server cancellation must not pretend live scopes have drained.
+            if not generation.active and lifecycle.task.done():
+                generation.closed.set()
+                self._retired.discard(generation)
+
+    async def _shutdown(self):
+        # Close admission before waiting on a reload which owns the lock.
+        self._closing = True
+        if self._shutdown_task is None:
+            self._shutdown_task = _create_task(self._shutdown_all(), name="hmr shutdown")
+            self._shutdown_task.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+        await asyncio.shield(self._shutdown_task)
+
+    async def _shutdown_all(self):
+        async with self._lock:
+            self._closing = True
+            if self.current is not None:
+                self._schedule(self.current)
+                self.current = None
+        if self._drains:
+            await asyncio.gather(*tuple(self._drains))
+        if self._shared is not None and self._shared.task is not None:
+            if self._shared_started:
+                await self._shared.finish(self.shutdown_timeout)
+            else:
+                with suppress(asyncio.CancelledError, Exception):
+                    await self._shared.task
+        if self._cleanup_errors:
+            raise LifespanError("; ".join(map(str, self._cleanup_errors)))
+
+    async def _lifespan(self, scope: Scope, receive: Receive, send: Send):
+        if self._started:
+            raise RuntimeError("A HotReload wrapper supports one lifespan on one event loop")
+        self._started = True
+        self._scope = {**scope, "type": "lifespan", "asgi": {"version": "3.0", "spec_version": "2.0"}}
+        self._shared_state = dict(scope.get("state", {}))
+        message = await receive()
+        if message["type"] != "lifespan.startup":
+            raise LifespanError("Expected lifespan.startup")
+        try:
+            async with self._lock:
+                if self.lifespan_shared is not None:
+                    self._shared = _Lifespan(self.lifespan_shared, self._scope, self._shared_state)
+                    try:
+                        await self._shared.start(self.startup_timeout)
+                        self._shared_started = True
+                    except BaseException:
+                        await self._shared.cancel(self.shutdown_timeout)
+                        raise
+                self.current = await self._prepare(self.app)
+        except Exception as error:
+            with suppress(Exception):
+                await self._shutdown()
+            await send({"type": "lifespan.startup.failed", "message": str(error)})
+            return
+        except BaseException:
+            await self._shutdown()
+            raise
+        try:
+            await send({"type": "lifespan.startup.complete"})
+            message = await receive()
+            if message["type"] != "lifespan.shutdown":
+                raise LifespanError("Expected lifespan.shutdown")
+            await self._shutdown()
+        except Exception as error:
+            with suppress(Exception):
+                await self._shutdown()
+            await send({"type": "lifespan.shutdown.failed", "message": str(error)})
+        except BaseException:
+            await self._shutdown()
+            raise
+        else:
+            await send({"type": "lifespan.shutdown.complete"})
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] == "lifespan":
+            await self._lifespan(scope, receive, send)
+            return
+        if scope["type"] not in {"http", "websocket"}:
+            raise ValueError(f"Unsupported ASGI scope: {scope['type']}")
+        generation = self.current
+        if generation is None or self._closing:
+            raise RuntimeError("HotReload is not serving requests")
+        task = asyncio.current_task()
+        assert task is not None
+        call = _Call(task, scope["type"], send)
+        # No await between selection and registration: a swap cannot miss a scope.
+        generation._calls.add(call)
+        generation._idle.clear()
+
+        async def receive_message():
+            message = await receive()
+            if message["type"] == "websocket.disconnect":
+                call.closed = True
+            return message
+
+        try:
+            await generation.app({**scope, "state": generation.state.copy()}, receive_message, call.send)
+        finally:
+            call.finished = True
+            generation._calls.discard(call)
+            if not generation.active:
+                generation._idle.set()

@@ -75,6 +75,48 @@ uvicorn-hmr main:app
 
 Everything will work as-expected, but with **hot** module reloading.
 
+## Experimental application generations
+
+```sh
+uvicorn-hmr main:app --generations --drain-timeout 30
+```
+
+This opt-in mode uses [`asgi-hmr`](../asgi-hmr/) to keep the Uvicorn server and
+listener alive. A candidate must finish lifespan startup before new scopes use
+it. Existing WebSockets and SSE responses retain their original app and resources;
+retired generations shut down independently after their calls return. A failed
+candidate leaves the previous app selected.
+
+The app's ordinary lifespan runs per generation. Use
+`--lifespan-shared resources:lifespan` for a separate ASGI lifespan callable that
+runs once per wrapper/event loop. Move pools, samplers or watchers that must
+not overlap into this explicit shared lifecycle. State is shallow-copied from
+shared lifespan to generation lifespan, then to each request.
+
+`--startup-timeout`, `--shutdown-timeout` and `--drain-timeout` default to 30
+seconds. The drain deadline closes accepted WebSockets with 1012 and cancels
+unfinished HTTP streams. It also bounds Uvicorn's final graceful request wait,
+rounded up to whole seconds. Cancellation must be cooperative. `--refresh`
+still explicitly asks browser clients to refresh after a successful swap.
+
+This is an asyncio/ASGI3 prototype requiring lifespan support. It preserves
+connection and resource ownership, not module snapshots: old functions can
+read new globals, new monkey patches and shared mutable values. `on_dispose`
+runs before old scopes drain, so generation resources must be closed in their
+lifespan. Read the [full lifecycle and isolation contract](../asgi-hmr/) before
+enabling overlap in an existing application.
+
+Both packages live in this repository and use the published `hmr` dependency:
+
+```sh
+uv sync --all-packages
+uv run python -m unittest discover -s tests -v
+```
+
+The same tests run in the existing CI matrix and cover real TCP WebSocket/SSE
+connections, actual source edits, startup rollback, multiple retiring generations,
+drain deadlines, changes during startup and final process shutdown.
+
 ## CLI Arguments
 
 I haven't copied all the configurable options from `uvicorn`. But contributions are welcome!

@@ -1,0 +1,302 @@
+"""Exercise the actual watcher, module loader and CLI over TCP connections."""
+
+import asyncio
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+from contextlib import AsyncExitStack
+from pathlib import Path
+
+import httpx
+from websockets.asyncio.client import connect
+
+PACKAGE = Path(__file__).resolve().parents[1] / "packages" / "uvicorn-hmr"
+APP = """
+import asyncio
+import builtins
+import json
+import os
+from pathlib import Path
+
+import helper
+from helper import value as bound_helper
+from reactivity.hmr import on_dispose
+
+VERSION = "__VERSION__"
+
+class Marker:
+    pass
+
+def install(value):
+    builtins.generation_patch = lambda: value
+    builtins.generation_installs = getattr(builtins, "generation_installs", 0) + 1
+
+install(VERSION)
+
+def record(event, version):
+    with Path("events.jsonl").open("a") as stream:
+        stream.write(json.dumps([event, version]) + "\\n")
+
+on_dispose(lambda version=VERSION: record("module_dispose", version))
+
+async def shared(scope, receive, send):
+    resource = {"closed": False}
+    scope["state"]["shared"] = resource
+    assert (await receive())["type"] == "lifespan.startup"
+    record("shared_start", "shared")
+    try:
+        await send({"type": "lifespan.startup.complete"})
+        assert (await receive())["type"] == "lifespan.shutdown"
+    finally:
+        resource["closed"] = True
+        record("shared_stop", "shared")
+    await send({"type": "lifespan.shutdown.complete"})
+
+def make_app(version, marker, bound):
+    resource = {"closed": False}
+
+    def snapshot(scope):
+        assert not resource["closed"]
+        assert not scope["state"]["shared"]["closed"]
+        return {
+            "captured": version, "global": VERSION,
+            "helper_captured": bound(), "helper_live": helper.value(),
+            "same_class": marker is Marker,
+            "patch": builtins.generation_patch(),
+            "installs": builtins.generation_installs, "pid": os.getpid(),
+            "shared_id": id(scope["state"]["shared"]),
+        }
+
+    async def app(scope, receive, send):
+        if scope["type"] == "lifespan":
+            assert (await receive())["type"] == "lifespan.startup"
+            record("start", version)
+            try:
+                if version == "slow":
+                    while not Path("release-slow").exists():
+                        await asyncio.sleep(0.02)
+                if version == "bad":
+                    await send({"type": "lifespan.startup.failed", "message": "candidate rejected"})
+                    return
+                await send({"type": "lifespan.startup.complete"})
+                assert (await receive())["type"] == "lifespan.shutdown"
+            finally:
+                resource["closed"] = True
+                record("stop", version)
+            await send({"type": "lifespan.shutdown.complete"})
+        elif scope["type"] == "websocket":
+            await receive()
+            await send({"type": "websocket.accept"})
+            try:
+                while (message := await receive())["type"] != "websocket.disconnect":
+                    await send({"type": "websocket.send", "text": json.dumps(snapshot(scope))})
+            finally:
+                record("ws_exit", version)
+        elif scope["path"] == "/events":
+            await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+            try:
+                while True:
+                    await send({"type": "http.response.body", "body": ("data: " + json.dumps(snapshot(scope)) + "\\n\\n").encode(), "more_body": True})
+                    try:
+                        if (await asyncio.wait_for(receive(), 0.05))["type"] == "http.disconnect":
+                            return
+                    except TimeoutError:
+                        pass
+            except OSError:
+                pass
+            finally:
+                record("sse_exit", version)
+        else:
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": json.dumps(snapshot(scope)).encode()})
+
+    return app
+
+app = make_app(VERSION, Marker, bound_helper)
+"""
+
+
+class WatcherGenerationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.write_app("one")
+        (self.root / "helper.py").write_text('def value(captured="h1"): return captured\n')
+        self.log = (self.root / "server.log").open("w+")
+        self.addCleanup(self.log.close)
+        self.process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "uvicorn_hmr",
+            "main:app",
+            "--generations",
+            "--lifespan-shared",
+            "main:shared",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--startup-timeout",
+            "5",
+            "--shutdown-timeout",
+            "2",
+            "--drain-timeout",
+            "20",
+            cwd=self.root,
+            env={**os.environ, "PYTHONPATH": str(PACKAGE), "NO_HMR_DAEMON": "1"},
+            stdout=self.log,
+            stderr=self.log,
+        )
+        self.addAsyncCleanup(self.stop)
+        await self.until(lambda: "Uvicorn running on " in self.logs())
+        self.url = self.logs().split("Uvicorn running on ", 1)[1].split()[0]
+        self.client = httpx.AsyncClient(base_url=self.url, timeout=3, trust_env=False)
+        self.addAsyncCleanup(self.client.aclose)
+        self.original = await self.response("one")
+
+    def logs(self):
+        return re.sub(r"\x1b\[[0-9;]*m", "", (self.root / "server.log").read_text())
+
+    def records(self):
+        path = self.root / "events.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    async def until(self, predicate):
+        async with asyncio.timeout(15):
+            while not (result := predicate()):
+                if self.process.returncode is not None:
+                    self.fail(self.logs())
+                await asyncio.sleep(0.02)
+            return result
+
+    def write_app(self, version):
+        (self.root / "main.py").write_text(APP.replace("__VERSION__", version))
+
+    async def response(self, version):
+        async with asyncio.timeout(15):
+            while True:
+                response = await self.client.get("/")
+                response.raise_for_status()
+                data = response.json()
+                if data["captured"] == version:
+                    return data
+                await asyncio.sleep(0.03)
+
+    async def ws_snapshot(self, ws):
+        await ws.send("snapshot")
+        async with asyncio.timeout(3):
+            return json.loads(await ws.recv())
+
+    async def sse_snapshot(self, lines, version):
+        async with asyncio.timeout(5):
+            async for line in lines:
+                if line.startswith("data: ") and (data := json.loads(line[6:]))["global"] == version:
+                    return data
+        self.fail("SSE ended before the expected update")
+
+    async def stop(self):
+        if self.process.returncode is None:
+            (self.root / "release-slow").touch()
+            if sys.platform == "win32":
+                # Windows venv launchers may own a separate interpreter child.
+                killer = await asyncio.create_subprocess_exec("taskkill", "/PID", str(self.process.pid), "/T", "/F", stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                await killer.wait()
+            else:
+                self.process.terminate()
+            try:
+                await asyncio.wait_for(self.process.wait(), 8)
+            except TimeoutError:
+                self.process.kill()
+                await self.process.wait()
+                self.fail(self.logs())
+
+    async def test_real_reload_preserves_streams_and_exposes_binding_boundaries(self):
+        async with AsyncExitStack() as stack:
+            ws = await stack.enter_async_context(connect(self.url.replace("http://", "ws://") + "/ws"))
+            sse = await stack.enter_async_context(self.client.stream("GET", "/events"))
+            lines = sse.aiter_lines()
+            self.assertEqual((await self.sse_snapshot(lines, "one"))["captured"], "one")
+            old = await self.ws_snapshot(ws)
+            self.assertTrue(old["same_class"])
+            for version in ("two", "three"):
+                self.write_app(version)
+                new = await self.response(version)
+                self.assertEqual(new["pid"], old["pid"])
+                self.assertEqual(new["shared_id"], old["shared_id"])
+                snapshot = await self.ws_snapshot(ws)
+                self.assertEqual((snapshot["captured"], snapshot["global"], snapshot["patch"]), ("one", version, version))
+                self.assertFalse(snapshot["same_class"])
+                self.assertGreater(snapshot["installs"], old["installs"])
+                self.assertEqual((await self.sse_snapshot(lines, version))["captured"], "one")
+                async with connect(self.url.replace("http://", "ws://") + "/ws") as fresh:
+                    self.assertEqual((await self.ws_snapshot(fresh))["captured"], version)
+            self.assertIn(["module_dispose", "one"], self.records())
+            self.assertNotIn(["stop", "one"], self.records())
+
+            self.write_app("bad")
+            await self.until(lambda: ["stop", "bad"] in self.records())
+            rolled_back = await self.response("three")
+            self.assertEqual((rolled_back["captured"], rolled_back["global"], rolled_back["patch"]), ("three", "bad", "bad"))
+            self.assertEqual((await self.ws_snapshot(ws))["captured"], "one")
+
+            self.write_app("four")
+            await self.response("four")
+            (self.root / "helper.py").write_text('def value(captured="h2"): return captured\n')
+            await self.until(lambda: self.logs().count("Starting a new generation") >= 5)
+            async with asyncio.timeout(10):
+                while (await self.response("four"))["helper_captured"] != "h2":  # noqa: ASYNC110 - polling a separate process
+                    await asyncio.sleep(0.03)
+            snapshot = await self.ws_snapshot(ws)
+            self.assertEqual((snapshot["helper_captured"], snapshot["helper_live"]), ("h1", "h2"))
+            self.assertEqual((await self.sse_snapshot(lines, "four"))["captured"], "one")
+
+        await self.until(lambda: ["stop", "one"] in self.records())
+        records = self.records()
+        self.assertLess(records.index(["ws_exit", "one"]), records.index(["stop", "one"]))
+        self.assertLess(records.index(["sse_exit", "one"]), records.index(["stop", "one"]))
+        self.assertEqual(records.count(["shared_start", "shared"]), 1)
+        self.assertEqual(self.logs().count("Started server process"), 1)
+        self.assertEqual(self.logs().count("Uvicorn running on"), 1)
+        await self.stop()
+        if sys.platform != "win32":
+            self.assertEqual(self.records()[-1], ["shared_stop", "shared"])
+        for unexpected in ("Task was destroyed", "cancel scope", "AssertionError"):
+            self.assertNotIn(unexpected, self.logs())
+
+    async def test_changes_during_candidate_startup_are_replayed(self):
+        self.write_app("slow")
+        await self.until(lambda: ["start", "slow"] in self.records())
+        self.assertEqual((await self.response("one"))["global"], "slow")
+        self.write_app("last")
+        await asyncio.sleep(0.4)
+        self.assertNotIn(["start", "last"], self.records())
+        (self.root / "release-slow").touch()
+        result = await self.response("last")
+        self.assertEqual(result["pid"], self.original["pid"])
+        self.assertEqual(self.logs().count("Started server process"), 1)
+        self.assertEqual(self.records().count(["shared_start", "shared"]), 1)
+
+    @unittest.skipIf(sys.platform == "win32", "Windows terminate does not request graceful ASGI shutdown")
+    async def test_shutdown_during_startup_does_not_reopen_the_watcher(self):
+        self.write_app("slow")
+        await self.until(lambda: ["start", "slow"] in self.records())
+        self.process.terminate()
+        await self.until(lambda: "Shutting down" in self.logs())
+        self.write_app("must_not_start")
+        (self.root / "release-slow").touch()
+        await asyncio.wait_for(self.process.wait(), 8)
+        records = self.records()
+        self.assertNotIn(["start", "must_not_start"], records)
+        self.assertEqual(records.count(["stop", "one"]), 1)
+        self.assertEqual(records.count(["stop", "slow"]), 1)
+        self.assertEqual(records[-1], ["shared_stop", "shared"])
+        for unexpected in ("AsyncLibraryNotFoundError", "Task was destroyed", "never retrieved"):
+            self.assertNotIn(unexpected, self.logs())
+
+
+if __name__ == "__main__":
+    unittest.main()

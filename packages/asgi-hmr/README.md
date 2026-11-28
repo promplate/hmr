@@ -1,0 +1,133 @@
+# asgi-hmr
+
+Experimental ASGI3 application generations for asyncio. The protocol server
+holds one `HotReload` wrapper for its lifetime. A reload starts a candidate's
+lifespan, selects it for new scopes, and drains the previous generation without
+restarting the server or its listener.
+
+```python
+from asgi_hmr import HotReload
+
+wrapper = HotReload(
+    first_app,
+    lifespan_shared=shared_lifespan_app,  # optional ASGI3 lifespan callable
+    startup_timeout=30,
+    shutdown_timeout=30,
+    drain_timeout=30,
+)
+
+# Give wrapper to an ASGI server with lifespan enabled. After startup:
+generation = await wrapper.reload(next_app)
+```
+
+This package owns ASGI dispatch, lifespan and drain semantics. Server adapters
+such as [`uvicorn-hmr`](../uvicorn-hmr/) own server configuration and file
+watching. It depends on the released `hmr` reactivity package, with no changes
+to its module loader and no Uvicorn, Starlette or FastAPI dependency.
+
+## Scope ownership and rollback
+
+Each HTTP request or WebSocket selects the current generation and registers
+its scope before the first `await`. The count is released in `finally` after
+the full application call returns, including cleanup or background work awaited
+by that call. SSE is a long-lived HTTP scope; the next HTTP keepalive request
+selects the current generation again. Detached background tasks must be managed
+by the application's lifespan; they are not counted as request scopes.
+
+`reload(app)` serializes candidates, awaits `lifespan.startup.complete`, then
+atomically swaps `current`. The old generation drains independently. Exceptions,
+`startup.failed`, startup timeout and caller cancellation keep the previous app
+selected and request candidate cleanup. Initial startup failure is reported to
+the server. Applications must implement ASGI3 lifespan; an arbitrary startup
+exception is never treated as "lifespan unsupported".
+
+`wrapper.current` and `wrapper.retired` expose generation objects with `number`,
+`app`, `state`, `active`, `closed` and `error`. The `closed` event is set only
+when all calls have returned and the lifespan task has ended. Shutdown errors
+remain visible through `error`.
+
+At the drain deadline, accepted WebSockets receive close code **1012** and
+remaining calls are canceled. An unaccepted WebSocket follows ASGI's HTTP 403
+rejection semantics. Sends are serialized to avoid racing a close; response
+bodies are never buffered. Cancellation never inserts a successful final HTTP
+body: Uvicorn aborts an unfinished SSE response, which the client recognizes as
+an incomplete HTTP response.
+
+Cancellation is cooperative. Tasks which ignore it retain their generation
+resources until they actually return, with a diagnostic. Synchronous blocking
+code can stall the event loop and its timers. A process restart is still needed
+for hard cancellation. This prototype supports asyncio, including AnyIO on
+asyncio; it does not implement a Trio backend or ASGI2/WSGI adaptation.
+
+## Shared and per-generation lifespans
+
+The app's ordinary lifespan runs for every generation. The optional
+`lifespan_shared` is a separate ASGI lifespan callable: it starts once per
+wrapper/event loop, before the first generation, and exits after all generations.
+Each worker owns its own wrapper and shared resources.
+
+Applications must explicitly separate work that can overlap from resources
+that must exist only once. Shared pools, samplers and config watchers belong
+in `lifespan_shared`; generation-local caches and managed background work
+belong in the ordinary app lifespan. The wrapper cannot infer this separation
+from an existing FastAPI lifespan.
+
+```python
+async def shared_lifespan(scope, receive, send):
+    assert (await receive())["type"] == "lifespan.startup"
+    async with open_database_pool() as pool:
+        scope["state"]["database"] = pool
+        await send({"type": "lifespan.startup.complete"})
+        assert (await receive())["type"] == "lifespan.shutdown"
+    await send({"type": "lifespan.shutdown.complete"})
+```
+
+Each generation receives a shallow copy of shared state; each request receives
+a shallow copy of its generation's state. Top-level dictionary changes are
+local, while objects inside it remain shared by reference. Use distinct keys
+for shared and generation resources. Keep cleanup references in lifespan-local
+variables so module-global rebinding cannot redirect cleanup to a newer pool.
+
+Every full lifespan executes in one stable task, allowing AnyIO task groups and
+cancel scopes to span startup through shutdown. Owned background tasks reset
+inherited HMR dependency tracking while preserving other user ContextVars.
+Lifespan reactive reads therefore cannot subscribe the initiating reload
+computation. Use state for resource transfer: ContextVar changes made inside
+shared lifespan are not propagated into sibling request or generation tasks.
+
+## Actual isolation boundary
+
+Generations retain app/coroutine identity and resource ownership. They do not
+snapshot Python modules. The HMR loader reuses each module's globals dictionary:
+
+| Old scope's reference | After reload |
+| --- | --- |
+| App object, running coroutine/code object | Retained |
+| Immutable value captured in a local, default or closure | Retained |
+| Directly held class/instance | Retained; a redefined class is a different object |
+| Module-global variable, helper name, or fresh runtime import | May resolve a new binding |
+| Captured helper function | Same function object, but its global reads can change |
+| Shared mutable object or library monkey patch | Changes visible across generations |
+
+`on_dispose` runs when the module re-executes, **before old scopes drain**.
+Generation-owned resources must be closed by their lifespan, not by
+`on_dispose`. Module-level installers must remain idempotent. Failed candidate
+startup cannot undo changed globals, monkey patches, threads or external writes.
+Rollback guarantees dispatch and lifecycle ownership, not module transactions.
+Dependency/runtime changes and crash isolation still require a new process.
+
+The shared callable's identity is selected at wrapper startup, but its globals
+are not frozen either. Keep shared setup outside the reload path where possible;
+replacing shared resources requires restarting the wrapper/process.
+
+## Verification
+
+From this repository, `uv sync --all-packages` installs this package and its
+adapter together. Run `uv run python -m unittest discover -s tests -v` for real
+TCP WebSocket/SSE tests, actual watcher/source edits, lifecycle failures and
+drain deadlines. The fixtures explicitly demonstrate old captured values
+coexisting with new module globals and monkey patches.
+
+- [ASGI lifespan/state](https://asgi.readthedocs.io/en/stable/specs/lifespan.html)
+- [HTTP/WebSocket scopes, flushing and close semantics](https://asgi.readthedocs.io/en/stable/specs/www.html)
+- [AnyIO cancellation and task-local scope ordering](https://anyio.readthedocs.io/en/stable/cancellation.html)
