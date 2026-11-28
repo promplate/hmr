@@ -61,7 +61,7 @@ def main(
             fg="red",
         )
 
-    from asyncio import FIRST_COMPLETED, CancelledError, Event, Future, ensure_future, run, sleep, wait
+    from asyncio import FIRST_COMPLETED, CancelledError, Event, Future, ensure_future, run, sleep, timeout, wait
     from contextlib import suppress
     from functools import cache, wraps
     from importlib import import_module
@@ -245,15 +245,30 @@ def main(
             async def shutdown(self, sockets=None):
                 if generations:
                     main_loop_started.clear()
+                    assert wrapper is not None
+                    wrapper.stop_accepting()
                 if refresh:
                     _try_refresh()
                 return await super().shutdown(sockets)
 
-            if refresh:
-
-                def _wait_tasks_to_complete(self):
+            async def _wait_tasks_to_complete(self):
+                if refresh:
                     _try_refresh()
-                    return super()._wait_tasks_to_complete()
+                if not generations:
+                    await super()._wait_tasks_to_complete()
+                    return
+                try:
+                    async with timeout(ceil(drain_timeout)):
+                        await super()._wait_tasks_to_complete()
+                except TimeoutError:
+                    logger.error("Cancel %s running task(s), timeout graceful shutdown exceeded", len(self.server_state.tasks))
+                    # A retired generation may already be cancelling a scope.
+                    # Deliver cancellation once, preserving its awaited finally
+                    # cleanup before normal lifespan.shutdown releases resources.
+                    for task in tuple(self.server_state.tasks):
+                        if not task.done() and not task.cancelling():
+                            task.cancel(msg="Task cancelled, timeout graceful shutdown exceeded")
+                    await super()._wait_tasks_to_complete()
 
         return _Server, Config
 
@@ -307,15 +322,24 @@ def main(
                             env_file=env_file,
                             log_level=log_level,
                             lifespan="on" if generations else "auto",
-                            timeout_graceful_shutdown=ceil(drain_timeout) if generations else None,
+                            # Generation mode owns the deadline above, avoiding
+                            # Uvicorn's unconditional second task cancellation.
+                            timeout_graceful_shutdown=None,
                         )
                     )
                     try:
-                        await server.serve()
-                        if wrapper is not None and wrapper.current is not None and server.started and not server.force_exit:
-                            # Uvicorn 0.24 can return after startup on SIGTERM without sending lifespan.shutdown.
-                            await server.shutdown()
-                        main_loop_started.clear()
+                        try:
+                            await server.serve()
+                            if wrapper is not None and wrapper.current is not None and server.started and not server.force_exit:
+                                # Uvicorn 0.24 can return after startup on SIGTERM without sending lifespan.shutdown.
+                                await server.shutdown()
+                        finally:
+                            main_loop_started.clear()
+                            if wrapper is not None and not server.force_exit:
+                                # startup.failed wakes Uvicorn before retained cleanup
+                                # returns. Newer Uvicorn raises SystemExit here, so
+                                # preserve ordered cleanup on both return and error.
+                                await wrapper.shutdown()
                     except KeyboardInterrupt:
                         break
                     finally:

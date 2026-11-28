@@ -95,9 +95,20 @@ shared lifespan to generation lifespan, then to each request.
 
 `--startup-timeout`, `--shutdown-timeout` and `--drain-timeout` default to 30
 seconds. At the drain deadline, the wrapper attempts a 1012 WebSocket close and
-cancels unfinished HTTP streams. The deadline also bounds Uvicorn's final graceful request wait,
-rounded up to whole seconds. Cancellation must be cooperative. `--refresh`
-still explicitly asks browser clients to refresh after a successful swap.
+cancels unfinished HTTP streams. The deadline also bounds the server's final
+graceful request wait, rounded up to whole seconds. At shutdown, the adapter
+closes reload admission before waiting for connections and requests cancellation
+only once per unfinished task, allowing its cleanup to finish before lifespan
+shutdown. Cancellation must be cooperative; this is not a hard process-exit
+deadline. `--refresh` still explicitly asks browser clients to refresh after a
+successful swap.
+
+If a generation's lifespan exits unexpectedly, new requests are rejected until
+a healthy candidate replaces it. A shared lifespan failure requires restarting
+the wrapper/process. If Uvicorn returns after successful initial startup without
+delivering lifespan shutdown, the adapter still performs ordered cleanup.
+After failed initial startup, it likewise keeps the event loop alive for any
+retained rollback tasks, so shared resources close after generation cleanup.
 
 This is an asyncio/ASGI3 prototype requiring lifespan support. It preserves
 connection and resource ownership, not module snapshots: old functions can

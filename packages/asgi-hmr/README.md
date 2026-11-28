@@ -46,6 +46,15 @@ exception is never treated as "lifespan unsupported".
 when all calls have returned and the lifespan task has ended. Shutdown errors
 remain visible through `error`.
 
+If a lifespan exits unexpectedly after startup, the wrapper rejects new HTTP
+requests with 503 and new WebSockets before acceptance instead of invoking an
+app with ended resources. A generation failure affects that generation; a
+healthy candidate can replace it. A shared lifespan failure blocks every
+generation and further reloads, requiring a wrapper/process restart. Failure of
+an already retired generation does not stop a healthy current generation.
+Existing calls can still fail if the application has already closed resources
+underneath them; the wrapper cannot restore those resources.
+
 At the drain deadline, the wrapper attempts to close accepted WebSockets with
 code **1012** and cancels remaining calls. A stalled send or disconnected peer
 can prevent delivery of the close frame. A close before acceptance follows
@@ -58,6 +67,22 @@ resources until they actually return, with a diagnostic. Synchronous blocking
 code can stall the event loop and its timers. A process restart is still needed
 for hard cancellation. This prototype supports asyncio, including AnyIO on
 asyncio; it does not implement a Trio backend or ASGI2/WSGI adaptation.
+
+`shutdown_timeout` gives the shutdown handshake and the lifespan task's return
+one combined deadline. On expiry, the wrapper requests cancellation and allows
+another `shutdown_timeout` for cancellation cleanup. If the task still has not
+returned, resource retention continues; this setting is not a hard limit on
+total shutdown time. Initial startup failure is reported after a bounded
+cancellation grace even if a task is still retained. Its ongoing cleanup can
+outlive the failure notification. Shared resources stay alive until that task
+actually exits, provided the host keeps the event loop running. The Uvicorn
+adapter awaits this cleanup before leaving its loop, including failed startup.
+
+Server adapters can call synchronous `wrapper.stop_accepting()` before waiting
+for connections, preventing new scopes and in-flight reload commits. The normal
+ASGI shutdown message then performs ordered cleanup. `await wrapper.shutdown()`
+provides the same idempotent cleanup when a server returns without delivering
+that message; repeated calls share one shutdown task.
 
 ## Shared and per-generation lifespans
 
@@ -96,6 +121,26 @@ inherited HMR dependency tracking while preserving other user ContextVars.
 Lifespan reactive reads therefore cannot subscribe the initiating reload
 computation. Use state for resource transfer: ContextVar changes made inside
 shared lifespan are not propagated into sibling request or generation tasks.
+
+By default, owned tasks copy their caller's ContextVars. If a request handler
+calls `reload()`, its tenant, principal or tracing bindings would also reach the
+candidate's lifespan. Supply `lifespan_context` when constructing the wrapper
+to make lifecycle tasks use a trusted application context instead:
+
+```python
+from contextvars import Context, copy_context
+
+# Capture application bindings before entering any request context.
+wrapper = HotReload(first_app, lifespan_context=copy_context())
+
+# Or start lifecycle tasks with ContextVar defaults only.
+neutral_wrapper = HotReload(first_app, lifespan_context=Context())
+```
+
+The wrapper snapshots the supplied context and gives each owned task a separate
+copy. Request handlers keep the context supplied by the server. Context copies
+preserve references to mutable values; this option does not isolate shared
+objects or process-wide state.
 
 ## Actual isolation boundary
 

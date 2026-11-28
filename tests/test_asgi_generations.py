@@ -5,8 +5,8 @@ import json
 import os
 import socket
 import unittest
-from contextlib import asynccontextmanager, suppress
-from contextvars import ContextVar
+from contextlib import asynccontextmanager, nullcontext, suppress
+from contextvars import Context, ContextVar
 
 import httpx
 import uvicorn
@@ -14,7 +14,7 @@ from anyio import create_task_group
 from asgi_hmr import HotReload, LifespanError
 from reactivity.hmr.core import HMR_CONTEXT
 from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 
 class Application:
@@ -81,6 +81,7 @@ class Application:
                     if (await asyncio.wait_for(receive(), 0.02))["type"] == "http.disconnect":
                         return
                 except TimeoutError:
+                    # Emit another SSE event while the client stays connected.
                     pass
         else:
             payload = self.payload(scope)
@@ -152,6 +153,209 @@ async def running(app, **options):
 
 
 class GenerationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_startup_failure_is_reported_before_noncooperative_cleanup_finishes(self):
+        async def check(shared_failure):
+            cancelled, release = asyncio.Event(), asyncio.Event()
+            shared = SharedLifespan()
+
+            async def failing(_scope, receive, _send):
+                await receive()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    await release.wait()
+
+            wrapper = HotReload(
+                Application("not started") if shared_failure else failing,
+                lifespan_shared=failing if shared_failure else shared,
+                startup_timeout=0.03,
+                shutdown_timeout=0.03,
+            )
+            incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+            incoming.put_nowait({"type": "lifespan.startup"})
+            lifespan = asyncio.create_task(wrapper({"type": "lifespan", "state": {}}, incoming.get, outgoing.put))
+            try:
+                with self.assertLogs("asgi_hmr", "ERROR") if not shared_failure else nullcontext():
+                    await asyncio.wait_for(cancelled.wait(), 1)
+                    failure = await asyncio.wait_for(outgoing.get(), 0.3)
+                self.assertEqual(failure["type"], "lifespan.startup.failed")
+                self.assertIn("startup exceeded", failure["message"])
+                self.assertFalse(lifespan.done())
+                self.assertIsNone(wrapper.current)
+                if not shared_failure:
+                    self.assertEqual(len(wrapper.retired), 1)
+                    self.assertEqual(shared.shutdowns, 0)
+                    self.assertFalse(shared.resource["closed"])
+            finally:
+                release.set()
+                await asyncio.wait_for(lifespan, 2)
+            self.assertEqual(wrapper.retired, ())
+            if not shared_failure:
+                self.assertEqual(shared.shutdowns, 1)
+
+        for shared_failure in (False, True):
+            with self.subTest(shared_failure=shared_failure):
+                await check(shared_failure)
+
+    async def test_unexpected_generation_exit_rejects_scopes_and_allows_recovery(self):
+        async def check(raises):
+            exit_lifespan, ended = asyncio.Event(), asyncio.Event()
+            first = Application("one")
+            entered_scopes = []
+
+            async def failing(scope, receive, send):
+                if scope["type"] != "lifespan":
+                    entered_scopes.append(scope["type"])
+                    return await first(scope, receive, send)
+                await receive()
+                scope["state"]["generation"] = first.resource
+                await send({"type": "lifespan.startup.complete"})
+                await exit_lifespan.wait()
+                first.resource["closed"] = True
+                ended.set()
+                if raises:
+                    raise RuntimeError("generation lifespan crashed")
+
+            with self.assertLogs("asgi_hmr", "ERROR"):
+                async with running(failing) as (wrapper, client, ws_url, _):
+                    generation = wrapper.current
+                    assert generation is not None
+                    self.assertEqual((await client.get("/")).status_code, 200)
+                    exit_lifespan.set()
+                    await ended.wait()
+                    # This waiter is queued before the task's done callback.
+                    self.assertIsNone(generation.error)
+                    messages = []
+
+                    async def send(message):
+                        messages.append(message)
+
+                    await wrapper({"type": "http"}, asyncio.Queue().get, send)
+                    self.assertEqual(messages[0]["status"], 503)
+                    self.assertIsNotNone(generation.error)
+                    self.assertEqual((await client.get("/")).status_code, 503)
+                    with self.assertRaises(InvalidStatus) as rejected:
+                        async with connect(ws_url):
+                            self.fail("WebSocket entered an unavailable generation")
+                    self.assertEqual(rejected.exception.response.status_code, 403)
+                    self.assertEqual(entered_scopes, ["http"])
+                    await wrapper.reload(Application("recovered"))
+                    self.assertEqual((await client.get("/")).json()["version"], "recovered")
+                    await asyncio.wait_for(generation.closed.wait(), 2)
+
+        for raises in (False, True):
+            with self.subTest(raises=raises):
+                await check(raises)
+
+    async def test_unexpected_retired_lifespan_exit_keeps_current_serving(self):
+        exit_lifespan, ended = asyncio.Event(), asyncio.Event()
+        first = Application("one")
+
+        async def failing(scope, receive, send):
+            if scope["type"] != "lifespan":
+                return await first(scope, receive, send)
+            await receive()
+            scope["state"]["generation"] = first.resource
+            await send({"type": "lifespan.startup.complete"})
+            await exit_lifespan.wait()
+            first.resource["closed"] = True
+            ended.set()
+            raise RuntimeError("retired lifespan crashed")
+
+        with self.assertLogs("asgi_hmr", "ERROR"):
+            async with running(failing) as (wrapper, client, ws_url, _):
+                retired = wrapper.current
+                assert retired is not None
+                async with connect(ws_url) as websocket:
+                    await websocket.send("before")
+                    await websocket.recv()
+                    current = await wrapper.reload(Application("two"))
+                    exit_lifespan.set()
+                    await ended.wait()
+                    self.assertEqual((await client.get("/")).json()["version"], "two")
+                    self.assertIs(wrapper.current, current)
+                    self.assertIsNone(current.error)
+                    self.assertIsNotNone(retired.error)
+                await asyncio.wait_for(retired.closed.wait(), 2)
+
+    async def test_shared_lifespan_exit_rejects_requests_and_pending_reload(self):
+        async def check(raises):
+            exit_lifespan, ended = asyncio.Event(), asyncio.Event()
+            candidate_entered, candidate_release = asyncio.Event(), asyncio.Event()
+            candidate = Application("candidate")
+
+            async def shared(_scope, receive, send):
+                await receive()
+                await send({"type": "lifespan.startup.complete"})
+                await exit_lifespan.wait()
+                ended.set()
+                if raises:
+                    raise RuntimeError("shared lifespan crashed")
+
+            async def delayed(scope, receive, send):
+                candidate_entered.set()
+                await candidate_release.wait()
+                await candidate(scope, receive, send)
+
+            with self.assertLogs("asgi_hmr", "ERROR"):
+                async with running(Application("one"), lifespan_shared=shared) as (wrapper, client, _, _):
+                    current = wrapper.current
+                    assert current is not None
+                    reloading = asyncio.create_task(wrapper.reload(delayed))
+                    try:
+                        await candidate_entered.wait()
+                        exit_lifespan.set()
+                        await ended.wait()
+                        self.assertEqual((await client.get("/")).status_code, 503)
+                        self.assertIsNotNone(current.error)
+                        candidate_release.set()
+                        with self.assertRaisesRegex(LifespanError, "Shared lifespan exited during candidate startup"):
+                            await reloading
+                        self.assertIs(wrapper.current, current)
+                        await asyncio.wait_for(candidate.finished.wait(), 2)
+                        with self.assertRaisesRegex(LifespanError, "Shared lifespan is no longer available"):
+                            await wrapper.reload(Application("never starts"))
+                    finally:
+                        candidate_release.set()
+                        await asyncio.gather(reloading, return_exceptions=True)
+
+        for raises in (False, True):
+            with self.subTest(raises=raises):
+                await check(raises)
+
+    async def test_shared_lifespan_exit_during_initial_startup_reports_failure(self):
+        exit_shared, first_entered, first_release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        first = Application("one")
+
+        async def shared(_scope, receive, send):
+            await receive()
+            await send({"type": "lifespan.startup.complete"})
+            await exit_shared.wait()
+
+        async def delayed(scope, receive, send):
+            first_entered.set()
+            await first_release.wait()
+            await first(scope, receive, send)
+
+        wrapper = HotReload(delayed, lifespan_shared=shared)
+        incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+        incoming.put_nowait({"type": "lifespan.startup"})
+        with self.assertLogs("asgi_hmr", "ERROR"):
+            lifespan = asyncio.create_task(wrapper({"type": "lifespan", "state": {}}, incoming.get, outgoing.put))
+            try:
+                await asyncio.wait_for(first_entered.wait(), 2)
+                exit_shared.set()
+                first_release.set()
+                self.assertEqual((await asyncio.wait_for(outgoing.get(), 2))["type"], "lifespan.startup.failed")
+                await asyncio.wait_for(lifespan, 2)
+                self.assertIsNone(wrapper.current)
+                self.assertEqual(first.shutdowns, 1)
+            finally:
+                first_release.set()
+                exit_shared.set()
+                await asyncio.gather(lifespan, return_exceptions=True)
+
     async def test_startup_failure_replies_and_releases_shared_resources(self):
         async def startup_failure(wrapper):
             messages = []
@@ -222,6 +426,46 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(candidate.shutdowns, 1)
         self.assertTrue(generation.closed.is_set())
         self.assertIsNone(generation.error)
+
+    async def test_explicit_lifespan_context_does_not_inherit_request_identity(self):
+        principal = ContextVar("request principal", default="missing")
+        context = Context()
+        context.run(principal.set, "application")
+        observed = []
+        first, next_app = Application("one"), Application("two")
+
+        async def candidate(scope, receive, send):
+            if scope["type"] == "lifespan":
+                observed.append(principal.get())
+                principal.set("generation")
+
+                async def child():
+                    observed.append(principal.get())
+
+                async with create_task_group() as group:
+                    group.start_soon(child)
+                    await next_app(scope, receive, send)
+            else:
+                await next_app(scope, receive, send)
+
+        async def app(scope, receive, send):
+            if scope["type"] == "http":
+                token = principal.set("request tenant")
+                try:
+                    await wrapper.reload(candidate)
+                    self.assertEqual(principal.get(), "request tenant")
+                finally:
+                    principal.reset(token)
+            await first(scope, receive, send)
+
+        async with running(app, lifespan_context=context) as (wrapper, client, _, _):
+            # Mutating the caller's Context after construction cannot replace the
+            # wrapper's trusted baseline, and each lifecycle gets its own copy.
+            context.run(principal.set, "later mutation")
+            self.assertEqual((await client.get("/reload")).status_code, 200)
+            self.assertEqual(observed, ["application", "generation"])
+            self.assertEqual(principal.get(), "missing")
+            self.assertEqual((await client.get("/")).json()["version"], "two")
 
     async def test_real_connections_survive_multiple_swaps_and_drain_independently(self):
         shared = SharedLifespan()
@@ -322,6 +566,28 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
                 await eventually(lambda: not wrapper.retired)
             self.assertIn("RuntimeError: rollback failed", "\n".join(logs.output))
             self.assertEqual((await client.get("/")).json()["version"], "one")
+
+    async def test_shared_failed_start_reports_a_separate_cleanup_error(self):
+        async def shared(_scope, receive, send):
+            await receive()
+            await send({"type": "lifespan.startup.failed", "message": "shared rejected"})
+            try:
+                await asyncio.Event().wait()
+            finally:
+                raise RuntimeError("shared rollback failed")
+
+        first = Application("never starts")
+        wrapper = HotReload(first, lifespan_shared=shared)
+        incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+        incoming.put_nowait({"type": "lifespan.startup"})
+        with self.assertLogs("asgi_hmr", "ERROR") as logs:
+            await asyncio.wait_for(wrapper({"type": "lifespan", "state": {}}, incoming.get, outgoing.put), 2)
+        failure = outgoing.get_nowait()
+        self.assertEqual(failure, {"type": "lifespan.startup.failed", "message": "shared rejected"})
+        self.assertIn("RuntimeError: shared rollback failed", "\n".join(logs.output))
+        self.assertEqual(first.startups, 0)
+        with self.assertRaisesRegex(LifespanError, "shared rollback failed"):
+            await wrapper.shutdown()
 
     async def test_two_retired_generations_drain_in_connection_close_order(self):
         apps = [Application(version) for version in ("one", "two", "three")]

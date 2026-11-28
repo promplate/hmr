@@ -1,0 +1,139 @@
+"""Regression cases for transport failures and lifecycle cleanup accounting."""
+
+import asyncio
+import gc
+import unittest
+import weakref
+from contextlib import asynccontextmanager, suppress
+
+from asgi_hmr import HotReload
+
+
+class Application:
+    def __init__(self, *, shutdown_ack_delay=0.0, shutdown_return_delay=0.0, fail_shutdown=False):
+        self.shutdown_ack_delay = shutdown_ack_delay
+        self.shutdown_return_delay = shutdown_return_delay
+        self.fail_shutdown = fail_shutdown
+        self.shutdown_started = asyncio.Event()
+        self.shutdown_acknowledged = asyncio.Event()
+        self.stopped = asyncio.Event()
+        self.request_started = asyncio.Event()
+        self.request_finished = asyncio.Event()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "lifespan":
+            message = await receive()
+            assert message["type"] == "lifespan.startup"
+            await send({"type": "lifespan.startup.complete"})
+            try:
+                message = await receive()
+                assert message["type"] == "lifespan.shutdown"
+                self.shutdown_started.set()
+                if self.shutdown_ack_delay:
+                    await asyncio.sleep(self.shutdown_ack_delay)
+                if self.fail_shutdown:
+                    raise RuntimeError("generation cleanup failed")
+                await send({"type": "lifespan.shutdown.complete"})
+                self.shutdown_acknowledged.set()
+                if self.shutdown_return_delay:
+                    await asyncio.sleep(self.shutdown_return_delay)
+            finally:
+                self.stopped.set()
+        else:
+            message = await receive()
+            assert message["type"] == "websocket.connect"
+            await send({"type": "websocket.accept"})
+            self.request_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                self.request_finished.set()
+
+
+@asynccontextmanager
+async def lifespan(wrapper):
+    incoming = asyncio.Queue()
+    outgoing = asyncio.Queue()
+    task = asyncio.create_task(wrapper({"type": "lifespan", "state": {}}, incoming.get, outgoing.put))
+    incoming.put_nowait({"type": "lifespan.startup"})
+    try:
+        message = await asyncio.wait_for(outgoing.get(), 5)
+        assert message["type"] == "lifespan.startup.complete"
+        yield wrapper
+    finally:
+        incoming.put_nowait({"type": "lifespan.shutdown"})
+        message = await asyncio.wait_for(outgoing.get(), 5)
+        assert message["type"] in {"lifespan.shutdown.complete", "lifespan.shutdown.failed"}
+        await asyncio.wait_for(task, 5)
+
+
+class CleanupRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unexpected_websocket_close_error_still_finishes_generation(self):
+        first = Application()
+        wrapper = HotReload(first, drain_timeout=0, shutdown_timeout=1)
+
+        async def receive():
+            return {"type": "websocket.connect"}
+
+        async def send(message):
+            if message["type"] == "websocket.close":
+                raise ValueError("transport close failed")
+
+        async with lifespan(wrapper):
+            old = wrapper.current
+            assert old is not None
+            request = asyncio.create_task(wrapper({"type": "websocket"}, receive, send))
+            try:
+                await asyncio.wait_for(first.request_started.wait(), 5)
+                with self.assertLogs("asgi_hmr", "ERROR") as logs:
+                    await wrapper.reload(Application())
+                    await asyncio.wait_for(old.closed.wait(), 5)
+                self.assertIn("ValueError: transport close failed", "\n".join(logs.output))
+                self.assertEqual(old.active, 0)
+                self.assertTrue(first.request_finished.is_set())
+                self.assertTrue(first.stopped.is_set())
+                self.assertNotIn(old, wrapper.retired)
+                self.assertTrue(request.cancelled())
+            finally:
+                request.cancel()
+                with suppress(asyncio.CancelledError):
+                    await request
+
+    async def test_shutdown_ack_and_task_return_share_one_deadline(self):
+        # Each wait fits separately; their sum exceeds the configured deadline.
+        first = Application(shutdown_ack_delay=0.15, shutdown_return_delay=0.15)
+        wrapper = HotReload(first, shutdown_timeout=0.25)
+        async with lifespan(wrapper):
+            old = wrapper.current
+            assert old is not None
+            with self.assertLogs("asgi_hmr", "ERROR"):
+                await wrapper.reload(Application())
+                await asyncio.wait_for(first.shutdown_started.wait(), 5)
+                started = asyncio.get_running_loop().time()
+                await asyncio.wait_for(old.closed.wait(), 5)
+                elapsed = asyncio.get_running_loop().time() - started
+            self.assertTrue(first.shutdown_acknowledged.is_set())
+            self.assertTrue(first.stopped.is_set())
+            self.assertIsInstance(old.error, TimeoutError)
+            # Only a broad upper bound: loaded CI runners may resume us late.
+            self.assertLess(elapsed, 2)
+
+    async def test_cleanup_error_does_not_keep_retired_generation_alive(self):
+        wrapper = HotReload(Application(fail_shutdown=True))
+        async with lifespan(wrapper):
+            old = wrapper.current
+            assert old is not None
+            reference = weakref.ref(old)
+            # Do not capture LogRecords here: their exc_info would itself keep
+            # the generation reachable through the shutdown traceback.
+            await wrapper.reload(Application())
+            await asyncio.wait_for(old.closed.wait(), 5)
+            self.assertIsInstance(old.error, RuntimeError)
+            del old
+            await asyncio.sleep(0)  # let the completed drain's callbacks run
+            gc.collect()
+            self.assertIsNone(reference())
+
+
+if __name__ == "__main__":
+    unittest.main()
