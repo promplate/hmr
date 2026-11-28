@@ -68,6 +68,60 @@ async def lifespan(wrapper):
 
 
 class CleanupRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_initial_startup_cannot_commit_after_shutdown(self):
+        async def check(shutdown_first):
+            entered, release = asyncio.Event(), asyncio.Event()
+            first, shared = Application(), Application()
+
+            async def delayed(scope, receive, send):
+                entered.set()
+                await release.wait()
+                await first(scope, receive, send)
+
+            wrapper = HotReload(delayed, lifespan_shared=shared)
+            incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+            incoming.put_nowait({"type": "lifespan.startup"})
+            if shutdown_first:
+                await wrapper.shutdown()
+            task = asyncio.create_task(wrapper({"type": "lifespan"}, incoming.get, outgoing.put))
+            try:
+                if not shutdown_first:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    wrapper.stop_accepting()
+                release.set()
+                self.assertEqual((await asyncio.wait_for(outgoing.get(), 2))["type"], "lifespan.startup.failed")
+                await asyncio.wait_for(task, 2)
+                self.assertIsNone(wrapper.current)
+                self.assertEqual(entered.is_set(), not shutdown_first)
+                self.assertEqual(first.stopped.is_set(), not shutdown_first)
+                self.assertEqual(shared.stopped.is_set(), not shutdown_first)
+            finally:
+                release.set()
+                incoming.put_nowait({"type": "lifespan.shutdown"})
+                await asyncio.wait_for(task, 2)
+
+        for shutdown_first in (True, False):
+            with self.subTest(shutdown_first=shutdown_first):
+                await check(shutdown_first)
+
+    async def test_failed_shutdown_reports_a_separate_cleanup_error(self):
+        async def app(_scope, receive, send):
+            await receive()
+            await send({"type": "lifespan.startup.complete"})
+            await receive()
+            await send({"type": "lifespan.shutdown.failed", "message": "shutdown rejected"})
+            try:
+                await asyncio.Event().wait()
+            finally:
+                raise RuntimeError("pool cleanup failed")
+
+        with self.assertLogs("asgi_hmr", "ERROR") as logs:
+            async with lifespan(HotReload(app)) as wrapper:
+                generation = wrapper.current
+                assert generation is not None
+        self.assertEqual(str(generation.error), "shutdown rejected")
+        self.assertIn("RuntimeError: pool cleanup failed", "\n".join(logs.output))
+
     async def test_unexpected_websocket_close_error_still_finishes_generation(self):
         first = Application()
         wrapper = HotReload(first, drain_timeout=0, shutdown_timeout=1)

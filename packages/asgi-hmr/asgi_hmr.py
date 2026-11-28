@@ -145,11 +145,14 @@ class _Lifespan:
             if not done:
                 raise TimeoutError(f"ASGI lifespan did not return after shutdown within {timeout:g}s")
             self.result()
-        except (Exception, asyncio.CancelledError):
+        except (Exception, asyncio.CancelledError) as error:
             if not await self.cancel(timeout):
                 logger.exception("Lifespan ignored cancellation; retaining its resources until it returns")
                 with suppress(asyncio.CancelledError, Exception):
                     await self.task
+            cleanup_error = None if self.task.cancelled() else self.task.exception()
+            if cleanup_error is not None and cleanup_error is not error:
+                logger.error("Application lifespan shutdown cleanup failed", exc_info=cleanup_error)
             raise
 
 
@@ -387,7 +390,7 @@ class HotReload:
             raise LifespanError("Expected lifespan.startup")
         try:
             async with self._lock:
-                if self.lifespan_shared is not None:
+                if self.lifespan_shared is not None and not self._closing:
                     self._shared = _Lifespan(self.lifespan_shared, self._scope, self._shared_state, self._context, self._shared_failed)
                     try:
                         await self._shared.start(self.startup_timeout)
@@ -396,7 +399,12 @@ class HotReload:
                         self._shared_startup_error = error
                         await self._shared.cancel(self.shutdown_timeout)
                         raise
+                if self._closing:
+                    raise LifespanError("HotReload shut down before starting the first generation")
                 generation = await self._prepare(self.app)
+                if self._closing:
+                    self._schedule(generation)
+                    raise LifespanError("HotReload shut down during initial startup")
                 if self._shared is not None and self._shared.failure() is not None:
                     self._schedule(generation)
                     raise LifespanError("Shared lifespan exited during initial startup")
