@@ -332,7 +332,8 @@ class HotReload:
         except Exception as error:
             generation.error = error
             self._cleanup_errors.append(f"Generation {generation.number}: {error}"[:1024])
-            logger.exception("Generation %s lifespan shutdown failed", generation.number)
+            phase = "startup cleanup" if startup_error is not None else "shutdown"
+            logger.exception("Generation %s lifespan %s failed", generation.number, phase)
         finally:
             # A server cancellation must not pretend live scopes have drained.
             if not generation.active and lifecycle.task.done():
@@ -368,7 +369,13 @@ class HotReload:
             await asyncio.gather(*tuple(self._drains))
         if self._shared is not None and self._shared.task is not None:
             if self._shared_started:
-                await self._shared.finish(self.shutdown_timeout)
+                try:
+                    await self._shared.finish(self.shutdown_timeout)
+                except Exception as error:
+                    logger.exception("Shared lifespan shutdown failed")
+                    if not self._cleanup_errors:
+                        raise
+                    self._cleanup_errors.append(f"Shared lifespan: {error}"[:1024])
             else:
                 await asyncio.wait((self._shared.task,))
                 cleanup_error = None if self._shared.task.cancelled() else self._shared.task.exception()

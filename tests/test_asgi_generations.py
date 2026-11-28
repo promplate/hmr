@@ -591,6 +591,30 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(LifespanError, "shared rollback failed"):
             await wrapper.shutdown()
 
+    async def test_initial_startup_failure_reports_both_cleanup_errors(self):
+        async def first(_scope, receive, send):
+            await receive()
+            await send({"type": "lifespan.startup.failed", "message": "app unavailable"})
+            raise RuntimeError("initial rollback failed")
+
+        async def shared(_scope, receive, send):
+            await receive()
+            await send({"type": "lifespan.startup.complete"})
+            await receive()
+            raise OSError("shared pool close failed")
+
+        wrapper = HotReload(first, lifespan_shared=shared)
+        incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+        incoming.put_nowait({"type": "lifespan.startup"})
+        with self.assertLogs("asgi_hmr", "ERROR") as logs:
+            await asyncio.wait_for(wrapper({"type": "lifespan"}, incoming.get, outgoing.put), 2)
+        self.assertEqual(outgoing.get_nowait(), {"type": "lifespan.startup.failed", "message": "app unavailable"})
+        output = "\n".join(logs.output)
+        self.assertIn("OSError: shared pool close failed", output)
+        self.assertIn("Generation 1 lifespan startup cleanup failed", output)
+        with self.assertRaisesRegex(LifespanError, "initial rollback failed.*shared pool close failed"):
+            await wrapper.shutdown()
+
     async def test_two_retired_generations_drain_in_connection_close_order(self):
         apps = [Application(version) for version in ("one", "two", "three")]
         shared = SharedLifespan()
