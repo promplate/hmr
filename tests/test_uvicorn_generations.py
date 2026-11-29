@@ -143,13 +143,20 @@ def make_app(version, marker, bound):
                             return
                     except TimeoutError:
                         pass
+            except OSError:
+                pass
+            finally:
+                record("sse_exit", version)
+        elif scope["path"] == "/events/final-on-cancel":
+            await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+            await send({"type": "http.response.body", "body": b"data: ready\\n\\n", "more_body": True})
+            try:
+                await asyncio.Event().wait()
             except asyncio.CancelledError:
                 try:
                     await send({"type": "http.response.body", "body": b"data: final\\n\\n", "more_body": False})
                 except OSError:
                     record("sse_final_rejected", version)
-            except OSError:
-                pass
             finally:
                 record("sse_exit", version)
         else:
@@ -398,9 +405,9 @@ class GenerationStartupFailureTests(GenerationCLITestCase):
 class GenerationShutdownTests(GenerationCLITestCase):
     async def test_shutdown_deadline_rejects_final_sse_body(self):
         await self.start_server(drain_timeout=0)
-        async with self.client.stream("GET", "/events") as response:
+        async with self.client.stream("GET", "/events/final-on-cancel") as response:
             lines = response.aiter_lines()
-            await self.sse_snapshot(lines, "one")
+            self.assertEqual(await anext(lines), "data: ready")
             self.process.terminate()
             with self.assertRaises(httpx.RemoteProtocolError):
                 async for line in lines:
