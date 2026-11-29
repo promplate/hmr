@@ -161,6 +161,42 @@ class CleanupRegressionTests(unittest.IsolatedAsyncioTestCase):
                 with suppress(asyncio.CancelledError):
                     await request
 
+    async def test_cancelled_websocket_can_close_after_a_stalled_write(self):
+        first = Application()
+        writing = asyncio.Event()
+        delivered = []
+        blocked_write = {"type": "websocket.send", "text": "busy"}
+        close = {"type": "websocket.close", "code": 1012, "reason": "reloading"}
+
+        async def app(scope, receive, send):
+            if scope["type"] == "lifespan":
+                await first(scope, receive, send)
+                return
+            await receive()
+            await send({"type": "websocket.accept"})
+            try:
+                await send(blocked_write)
+            except asyncio.CancelledError:
+                with self.assertRaises(OSError):
+                    await send({"type": "websocket.send", "text": "late"})
+                await send(close)
+                with self.assertRaises(OSError):
+                    await send(close)
+
+        async def transport_send(message):
+            if message == blocked_write:
+                writing.set()
+                await asyncio.Event().wait()
+            delivered.append(message)
+
+        incoming = asyncio.Queue()
+        incoming.put_nowait({"type": "websocket.connect"})
+        async with lifespan(HotReload(app, drain_timeout=0, shutdown_timeout=0.05)) as wrapper, asyncio.timeout(5), asyncio.TaskGroup() as sockets:
+            sockets.create_task(wrapper({"type": "websocket"}, incoming.get, transport_send))
+            await writing.wait()
+            await wrapper.reload(Application())
+        self.assertEqual(delivered, [{"type": "websocket.accept"}, close])
+
     async def test_forced_websocket_close_preserves_connection_context(self):
         wrapper = HotReload(Application(), drain_timeout=0, lifespan_context=Context())
         connection = ContextVar("connection", default="outside")

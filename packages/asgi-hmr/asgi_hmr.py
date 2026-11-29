@@ -179,9 +179,11 @@ class _Call:
 
     async def send(self, message: Message):
         async with self.send_lock:
-            if self.expired or (self.kind == "websocket" and self.closed):
+            # A stalled write can keep expire() from sending a close before it cancels the handler.
+            closing_websocket = self.kind == "websocket" and message["type"] == "websocket.close"
+            if self.closed or (self.expired and (self.finished or not closing_websocket)):
                 raise OSError("ASGI generation has expired")
-            if message["type"] == "websocket.close":
+            if closing_websocket:
                 self.closed = True
             await self.send_raw(message)
 
