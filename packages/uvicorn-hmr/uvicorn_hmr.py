@@ -111,6 +111,9 @@ def main(
             try:
                 candidate = getattr(import_module(module), attr)
                 if refresh:
+                    if not generations:
+                        # Restart mode can serve the imported app when browser refresh is unavailable.
+                        self.app = candidate
                     candidate = _try_patch(candidate)
                 if swapping:
                     assert wrapper is not None
@@ -125,6 +128,8 @@ def main(
             except CancelledError:
                 raise
             except BaseException:
+                if not hasattr(self, "app"):
+                    raise
                 with self.error_filter:
                     raise
             finally:
