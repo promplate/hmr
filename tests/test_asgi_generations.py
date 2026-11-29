@@ -261,8 +261,8 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(raises=raises):
                 await check(raises)
 
-    async def test_reported_lifespan_failure_closes_admission_during_cleanup(self):
-        async def check(shared):
+    async def test_early_shutdown_message_closes_admission_during_cleanup(self):
+        async def check(shared, shutdown):
             first = Application("one")
             fail, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
@@ -276,7 +276,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
                 await fail.wait()
                 first.resource["closed"] = True
                 try:
-                    await send({"type": "lifespan.shutdown.failed", "message": "pool unavailable"})
+                    await send(shutdown)
                 finally:
                     cleaning.set()
                     await release.wait()
@@ -301,9 +301,10 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
                     finally:
                         release.set()
 
-        for shared in (False, True):
-            with self.subTest(shared=shared):
-                await check(shared)
+        for shutdown in ({"type": "lifespan.shutdown.complete"}, {"type": "lifespan.shutdown.failed", "message": "pool unavailable"}):
+            for shared in (False, True):
+                with self.subTest(shared=shared, message=shutdown["type"]):
+                    await check(shared, shutdown)
 
     async def test_failure_after_startup_ack_rejects_the_candidate(self):
         release = asyncio.Event()

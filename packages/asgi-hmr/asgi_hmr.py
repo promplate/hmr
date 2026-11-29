@@ -81,17 +81,21 @@ class _Lifespan:
         return self.task.result()
 
     async def send(self, message: Message):
-        if message["type"] == "lifespan.shutdown.failed" and self.phase == "startup" and not self.stopping:
+        message_type = message["type"]
+        if message_type in {f"lifespan.{self.phase}.complete", f"lifespan.{self.phase}.failed"}:
+            await self.outgoing.put(message)
+            return
+
+        error = LifespanError(f"Unexpected lifespan message: {message_type}")
+        if message_type in {"lifespan.shutdown.complete", "lifespan.shutdown.failed"} and not self.stopping:
             # Outer middleware can keep the task alive after the app's resources have closed.
-            error = LifespanError(message.get("message") or "Application lifespan failed before shutdown")
+            if message_type == "lifespan.shutdown.failed":
+                error = LifespanError(message.get("message") or "Application lifespan failed before shutdown")
             if self.error is None:
                 self.error = error
                 self.on_failure(error)
                 logger.error("Application lifespan failed before shutdown: %s", error)
-            raise error
-        if message["type"] not in {f"lifespan.{self.phase}.complete", f"lifespan.{self.phase}.failed"}:
-            raise LifespanError(f"Unexpected lifespan message: {message['type']}")
-        await self.outgoing.put(message)
+        raise error
 
     async def exchange(self, phase: str, timeout: float):
         assert self.task is not None
