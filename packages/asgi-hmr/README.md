@@ -133,10 +133,10 @@ Lifespan reactive reads therefore cannot subscribe the initiating reload
 computation. Use state for resource transfer: ContextVar changes made inside
 shared lifespan are not propagated into sibling request or generation tasks.
 
-By default, owned tasks copy their caller's ContextVars. If a request handler
-calls `reload()`, its tenant, principal or tracing bindings would also reach the
-candidate's lifespan. Supply `lifespan_context` when constructing the wrapper
-to make lifecycle tasks use a trusted application context instead:
+By default, lifespan and drain tasks copy their caller's ContextVars. If a
+request handler calls `reload()`, its tenant, principal or tracing bindings
+also reach the candidate's lifespan. To run lifecycle tasks in a trusted
+application context, supply `lifespan_context` when constructing the wrapper.
 
 ```python
 from contextvars import Context, copy_context
@@ -148,10 +148,12 @@ wrapper = HotReload(first_app, lifespan_context=copy_context())
 neutral_wrapper = HotReload(first_app, lifespan_context=Context())
 ```
 
-The wrapper snapshots the supplied context and gives each owned task a separate
-copy. Request handlers keep the context supplied by the server. Context copies
-preserve references to mutable values; this option does not isolate shared
-objects or process-wide state.
+The wrapper snapshots the supplied context and copies it for each lifespan
+and drain task. Request handlers keep the context supplied by the server.
+When a drain closes a WebSocket, send middleware runs in a copy of that
+connection task's context. Context copies preserve references to mutable
+values. Changes to shared objects and process-wide state remain visible
+across tasks.
 
 ## Actual isolation boundary
 
