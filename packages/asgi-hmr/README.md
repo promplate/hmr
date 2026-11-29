@@ -48,10 +48,12 @@ remain visible through `error`.
 
 If a lifespan exits unexpectedly after startup, the wrapper rejects new HTTP
 requests with 503 and new WebSockets before acceptance instead of invoking an
-app with ended resources. A generation failure affects that generation; a
-healthy candidate can replace it. A shared lifespan failure blocks every
-generation and further reloads, requiring a wrapper/process restart. Failure of
-an already retired generation does not stop a healthy current generation.
+app with ended resources. If the app reports `lifespan.shutdown.failed` before
+shutdown, rejection starts immediately, even while middleware finishes cleanup.
+A generation failure affects that generation. A healthy candidate can replace
+it. A shared lifespan failure blocks every generation and further reloads,
+requiring a wrapper/process restart. Failure of an already retired generation
+does not stop a healthy current generation.
 Existing calls can still fail if the application has already closed resources
 underneath them; the wrapper cannot restore those resources.
 

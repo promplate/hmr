@@ -261,6 +261,69 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(raises=raises):
                 await check(raises)
 
+    async def test_reported_lifespan_failure_closes_admission_during_cleanup(self):
+        async def check(shared):
+            first = Application("one")
+            fail, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+            async def failing(scope, receive, send):
+                if scope["type"] != "lifespan":
+                    return await first(scope, receive, send)
+                await receive()
+                scope["state"]["generation"] = first.resource
+                await send({"type": "lifespan.startup.complete"})
+                await fail.wait()
+                first.resource["closed"] = True
+                try:
+                    await send({"type": "lifespan.shutdown.failed", "message": "pool unavailable"})
+                finally:
+                    cleaning.set()
+                    await release.wait()
+
+            with self.assertLogs("asgi_hmr", "ERROR"):
+                async with running(first if shared else failing, lifespan_shared=failing if shared else None) as (wrapper, client, ws_url, _):
+                    self.assertEqual((await client.get("/")).status_code, 200)
+                    fail.set()
+                    try:
+                        await asyncio.wait_for(cleaning.wait(), 2)
+                        self.assertEqual((await client.get("/")).status_code, 503)
+                        with self.assertRaises(InvalidStatus) as rejected:
+                            async with connect(ws_url):
+                                self.fail("WebSocket entered a failed lifespan")
+                        self.assertEqual(rejected.exception.response.status_code, 403)
+                        if shared:
+                            with self.assertRaisesRegex(LifespanError, "Shared lifespan is no longer available"):
+                                await wrapper.reload(Application("two"))
+                        else:
+                            await wrapper.reload(Application("two"))
+                            self.assertEqual((await client.get("/")).json()["version"], "two")
+                    finally:
+                        release.set()
+
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                await check(shared)
+
+    async def test_failure_after_startup_ack_rejects_the_candidate(self):
+        release = asyncio.Event()
+
+        async def candidate(_scope, receive, send):
+            await receive()
+            await send({"type": "lifespan.startup.complete"})
+            try:
+                await send({"type": "lifespan.shutdown.failed", "message": "candidate pool closed"})
+            finally:
+                await release.wait()
+
+        with self.assertLogs("asgi_hmr", "ERROR"):
+            async with running(Application("one")) as (wrapper, client, _, _):
+                try:
+                    with self.assertRaisesRegex(LifespanError, "candidate pool closed"):
+                        await wrapper.reload(candidate)
+                    self.assertEqual((await client.get("/")).json()["version"], "one")
+                finally:
+                    release.set()
+
     async def test_unexpected_retired_lifespan_exit_keeps_current_serving(self):
         exit_lifespan, ended = asyncio.Event(), asyncio.Event()
         first = Application("one")

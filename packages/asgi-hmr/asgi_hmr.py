@@ -81,6 +81,14 @@ class _Lifespan:
         return self.task.result()
 
     async def send(self, message: Message):
+        if message["type"] == "lifespan.shutdown.failed" and self.phase == "startup" and not self.stopping:
+            # Outer middleware can keep the task alive after the app's resources have closed.
+            error = LifespanError(message.get("message") or "Application lifespan failed before shutdown")
+            if self.error is None:
+                self.error = error
+                self.on_failure(error)
+                logger.error("Application lifespan failed before shutdown: %s", error)
+            raise error
         if message["type"] not in {f"lifespan.{self.phase}.complete", f"lifespan.{self.phase}.failed"}:
             raise LifespanError(f"Unexpected lifespan message: {message['type']}")
         await self.outgoing.put(message)
@@ -117,6 +125,9 @@ class _Lifespan:
         self.task = _create_task(self.run(), name="hmr lifespan", context=self.context)
         self.task.add_done_callback(self.done, context=self.task.get_context().copy())
         await self.exchange("startup", timeout)
+        # A failure can arrive before this task consumes the startup acknowledgement.
+        if self.error is not None:
+            raise self.error
         self.started = True
 
     async def cancel(self, timeout: float):
