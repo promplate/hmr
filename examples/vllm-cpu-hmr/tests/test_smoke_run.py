@@ -323,7 +323,7 @@ class SmokeRunTests(unittest.TestCase):
         # The wait hook fires after reaping the leader. Other hooks fire
         # before restoration or evidence writes, while a second signal could still abort them.
         owner, attribute, original, ready = {
-            "restore": (Path, "write_bytes", Path.write_bytes, lambda path, *_: os.path.samefile(path, self.source / smoke.TARGET)),
+            "restore": (Path, "write_bytes", Path.write_bytes, lambda path, *_: Path(path).samefile(self.source / smoke.TARGET)),
             "hash": (smoke, "python_source_hashes", smoke.python_source_hashes, lambda _: self.process.returncode is not None),
             "receipt": (Path, "write_text", Path.write_text, lambda path, *_, **__: path.name == "cpu-smoke-receipt.json"),
             "wait": (self.process.wait, "side_effect", self.wait, lambda **_: True),
