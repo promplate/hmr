@@ -12,6 +12,7 @@ from pathlib import Path
 
 import httpx
 from websockets.asyncio.client import connect
+from websockets.exceptions import InvalidStatus
 
 PACKAGE = Path(__file__).resolve().parents[1] / "packages" / "uvicorn-hmr"
 APP = """
@@ -70,6 +71,7 @@ def make_app(version, marker, bound):
             "same_class": marker is Marker,
             "patch": builtins.generation_patch(),
             "installs": builtins.generation_installs, "pid": os.getpid(),
+            "port": scope["server"][1],
             "shared_id": id(scope["state"]["shared"]),
         }
 
@@ -77,6 +79,8 @@ def make_app(version, marker, bound):
         if scope["type"] == "lifespan":
             message = await receive()
             assert message["type"] == "lifespan.startup"
+            lock_path = Path("generation.lock")
+            lock = lock_path.open("x") if Path("require-exclusive-lifespan").exists() else None
             record("start", version)
             try:
                 if version == "slow":
@@ -101,6 +105,9 @@ def make_app(version, marker, bound):
                         await asyncio.sleep(0.02)
                     assert not scope["state"]["shared"]["closed"]
                 resource["closed"] = True
+                if lock is not None:
+                    lock.close()
+                    lock_path.unlink()
                 record("stop", version)
                 if version == "fail_cleanup" and Path("fail-rollback").exists():
                     raise RuntimeError("rollback flush failed")
@@ -179,13 +186,14 @@ class GenerationCLITestCase(unittest.IsolatedAsyncioTestCase):
         self.log = (self.root / "server.log").open("w+")
         self.addCleanup(self.log.close)
 
-    async def start_server(self, *, wait_started=True, drain_timeout=20, shutdown_timeout: float = 2, lifespan_shared="main:shared"):
+    async def start_server(self, *, wait_started=True, drain_timeout=20, shutdown_timeout: float = 2, lifespan_shared="main:shared", lifespan_overlap=True):
         self.process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
             "uvicorn_hmr",
             "main:app",
             "--generations",
+            *(() if lifespan_overlap else ("--no-lifespan-overlap",)),
             "--lifespan-shared",
             lifespan_shared,
             "--host",
@@ -242,6 +250,9 @@ class GenerationCLITestCase(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(15):
             while True:
                 response = await self.client.get("/")
+                if response.status_code == 503:
+                    await asyncio.sleep(0.03)
+                    continue
                 response.raise_for_status()
                 data = response.json()
                 if data["captured"] == version:
@@ -277,6 +288,88 @@ class GenerationCLITestCase(unittest.IsolatedAsyncioTestCase):
                 self.process.kill()
                 await self.process.wait()
                 self.fail(self.logs())
+
+
+class GenerationOptionTests(unittest.TestCase):
+    def test_lifespan_overlap_opt_out_requires_generation_mode(self):
+        from typer.testing import CliRunner
+        from uvicorn_hmr import app
+
+        result = CliRunner().invoke(app, ["main:app", "--no-lifespan-overlap"])
+        self.assertEqual(result.exit_code, 2)
+        self.assertIn("--no-lifespan-overlap requires --generations", result.output)
+
+
+class SerialWatcherGenerationTests(GenerationCLITestCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        (self.root / "require-exclusive-lifespan").touch()
+        await self.start_server(lifespan_overlap=False)
+
+    async def test_existing_scopes_drain_before_next_startup_on_the_same_listener(self):
+        async with AsyncExitStack() as stack:
+            websocket = await stack.enter_async_context(connect(self.url.replace("http://", "ws://") + "/ws"))
+            stream = await stack.enter_async_context(self.client.stream("GET", "/events"))
+            lines = stream.aiter_lines()
+            self.assertEqual((await self.sse_snapshot(lines, "one"))["captured"], "one")
+            self.write_app("two")
+            await self.until(lambda: "Starting a new generation" in self.logs())
+            self.assertEqual((await self.client.get("/")).status_code, 503)
+            with self.assertRaises(InvalidStatus) as rejected:
+                async with connect(self.url.replace("http://", "ws://") + "/ws"):
+                    self.fail("WebSocket entered during serial handoff")
+            self.assertEqual(rejected.exception.response.status_code, 403)
+            self.assertEqual((await self.ws_snapshot(websocket))["captured"], "one")
+            self.assertEqual((await self.sse_snapshot(lines, "two"))["captured"], "one")
+            self.assertNotIn(["start", "two"], self.records())
+            await websocket.close()
+            await self.until(lambda: ["ws_exit", "one"] in self.records())
+            self.assertNotIn(["stop", "one"], self.records())
+            self.assertNotIn(["start", "two"], self.records())
+            await stream.aclose()
+            second = await self.response("two")
+            self.assertEqual((second["pid"], second["port"], second["shared_id"]), (self.original["pid"], self.original["port"], self.original["shared_id"]))
+            async with connect(self.url.replace("http://", "ws://") + "/ws") as fresh:
+                self.assertEqual((await self.ws_snapshot(fresh))["captured"], "two")
+
+        self.write_app("three")
+        third = await self.response("three")
+        self.assertEqual((third["pid"], third["port"]), (self.original["pid"], self.original["port"]))
+        records = self.records()
+        self.assertLess(records.index(["stop", "one"]), records.index(["start", "two"]))
+        self.assertLess(records.index(["stop", "two"]), records.index(["start", "three"]))
+        self.assertEqual(records.count(["shared_start", "shared"]), 1)
+        self.assertEqual(self.logs().count("Started server process"), 1)
+        self.assertEqual(self.logs().count("Uvicorn running on"), 1)
+        self.assertNotIn("FileExistsError", self.logs())
+
+    async def test_failed_startup_returns_503_until_a_later_source_edit_recovers(self):
+        self.write_app("bad")
+        await self.until(lambda: ["stop", "bad"] in self.records())
+        self.assertEqual((await self.client.get("/")).status_code, 503)
+        self.assertEqual(self.records().count(["start", "one"]), 1)
+        self.write_app("recovered")
+        recovered = await self.response("recovered")
+        self.assertEqual((recovered["pid"], recovered["port"], recovered["shared_id"]), (self.original["pid"], self.original["port"], self.original["shared_id"]))
+        records = self.records()
+        self.assertLess(records.index(["stop", "one"]), records.index(["start", "bad"]))
+        self.assertLess(records.index(["stop", "bad"]), records.index(["start", "recovered"]))
+        self.assertEqual(records.count(["shared_start", "shared"]), 1)
+        self.assertNotIn("FileExistsError", self.logs())
+        self.assertEqual(self.logs().count("Started server process"), 1)
+
+    @unittest.skipIf(sys.platform == "win32", "Windows terminate does not request graceful ASGI shutdown")
+    async def test_shutdown_during_serial_gap_does_not_start_the_candidate(self):
+        async with connect(self.url.replace("http://", "ws://") + "/ws"):
+            self.write_app("two")
+            await self.until(lambda: "Starting a new generation" in self.logs())
+            self.assertEqual((await self.client.get("/")).status_code, 503)
+            self.process.terminate()
+            await asyncio.wait_for(self.process.wait(), 8)
+        records = self.records()
+        self.assertNotIn(["start", "two"], records)
+        self.assertLess(records.index(["stop", "one"]), records.index(["shared_stop", "shared"]))
+        self.assertIn("Application shutdown complete", self.logs())
 
 
 class WatcherGenerationTests(GenerationCLITestCase):

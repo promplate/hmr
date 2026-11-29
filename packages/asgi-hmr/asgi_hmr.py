@@ -238,9 +238,11 @@ class HotReload:
     event loop and stopped after every generation. Its state is shallow-copied
     into each generation; request state is a shallow copy of that generation.
 
-    A successful ``reload`` returns after startup and the pointer swap, without
-    waiting for the old generation to drain. Startup failure leaves the current
-    app pointer unchanged, but cannot undo Python imports or global side effects.
+    By default, ``reload`` starts a candidate before draining the old generation,
+    preserving the current app on startup failure. ``lifespan_overlap=False``
+    instead drains and closes every prior generation before candidate startup.
+    New scopes are rejected during that gap; failure leaves no current app until
+    a later reload succeeds. Neither mode can undo imports or global side effects.
     """
 
     def __init__(
@@ -249,6 +251,7 @@ class HotReload:
         *,
         lifespan_shared: ASGIApp | None = None,
         lifespan_context: TaskContext | None = None,
+        lifespan_overlap: bool = True,
         startup_timeout: float = 30.0,
         shutdown_timeout: float = 30.0,
         drain_timeout: float = 30.0,
@@ -257,6 +260,7 @@ class HotReload:
             raise ValueError("Lifespan timeouts must be finite and positive; drain_timeout must be finite and nonnegative")
         self.app = app
         self.lifespan_shared = lifespan_shared
+        self.lifespan_overlap = lifespan_overlap
         self._context = None if lifespan_context is None else lifespan_context.copy()
         self.startup_timeout = startup_timeout
         self.shutdown_timeout = shutdown_timeout
@@ -272,6 +276,7 @@ class HotReload:
         self._scope: Scope = {}
         self._sequence = 0
         self._started = False
+        self._initialized = False
         self._closing = False
         self._shutdown_task: asyncio.Task | None = None
         self._cleanup_errors: deque[str] = deque(maxlen=16)
@@ -301,12 +306,34 @@ class HotReload:
         return generation
 
     async def reload(self, app: ASGIApp):
-        """Start a candidate, then atomically select it for future scopes."""
+        """Select a candidate after startup, optionally closing prior apps first."""
+        if not self.lifespan_overlap:
+            caller = asyncio.current_task()
+            generations = self.retired + ((self.current,) if self.current is not None else ())
+            if any(call.task is caller for generation in generations for call in generation._calls):
+                # Check before taking the lock: another reload may already own
+                # it while waiting for this request to return.
+                raise RuntimeError("A serial reload cannot be awaited from an active application scope")
+            del generations
         async with self._lock:
-            if self._closing or self.current is None:
+            if self._closing or not self._initialized:
                 raise RuntimeError("HotReload is not serving requests")
             if self._shared is not None and self._shared.failure() is not None:
                 raise LifespanError("Shared lifespan is no longer available")
+            if not self.lifespan_overlap:
+                if self.current is not None:
+                    self._schedule(self.current)
+                    self.current = None
+                if self._drains:
+                    # wait() does not cancel the owned drains if this caller is
+                    # cancelled. A later reload must still await their cleanup.
+                    await asyncio.wait(tuple(self._drains))
+                if self._retired or self._cleanup_errors:
+                    raise LifespanError("Previous generation cleanup did not complete successfully; restart required")
+                if self._closing:
+                    raise RuntimeError("HotReload shut down while draining generations")
+                if self._shared is not None and self._shared.failure() is not None:
+                    raise LifespanError("Shared lifespan exited while draining generations")
             generation = await self._prepare(app)
             if self._closing:
                 self._schedule(generation)
@@ -316,7 +343,8 @@ class HotReload:
                 raise LifespanError("Shared lifespan exited during candidate startup")
             previous, self.current = self.current, generation
             self.app = app
-            self._schedule(previous)
+            if previous is not None:
+                self._schedule(previous)
             return generation
 
     async def _drain(self, generation: Generation, *, startup_error: BaseException | None = None):
@@ -445,6 +473,7 @@ class HotReload:
                     self._schedule(generation)
                     raise LifespanError("Shared lifespan exited during initial startup")
                 self.current = generation
+                self._initialized = True
                 # The outer lifespan waits until server shutdown; do not keep
                 # its first generation alive after the current pointer changes.
                 del generation
@@ -482,16 +511,17 @@ class HotReload:
         if scope["type"] not in {"http", "websocket"}:
             raise ValueError(f"Unsupported ASGI scope: {scope['type']}")
         generation = self.current
-        if generation is None or self._shutdown_task is not None:
+        if not self._initialized or self._shutdown_task is not None:
             raise RuntimeError("HotReload is not serving requests")
-        assert generation._lifespan is not None
         failure = self._shared.failure() if self._shared is not None else None
-        if failure is None:
-            failure = generation._lifespan.failure()
-        if failure is not None:
-            generation.error = failure
+        if generation is not None:
+            assert generation._lifespan is not None
+            if failure is None:
+                failure = generation._lifespan.failure()
+            if failure is not None:
+                generation.error = failure
         # Uvicorn can dispatch an already queued request while closing its listener.
-        if self._closing or failure is not None:
+        if self._closing or generation is None or failure is not None:
             if scope["type"] == "http":
                 await send({"type": "http.response.start", "status": 503, "headers": [(b"content-length", b"0")]})
                 await send({"type": "http.response.body", "body": b""})

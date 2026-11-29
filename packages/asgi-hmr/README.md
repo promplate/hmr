@@ -1,9 +1,9 @@
 # asgi-hmr
 
 Experimental ASGI3 application generations for asyncio. The protocol server
-holds one `HotReload` wrapper for its lifetime. A reload starts a candidate's
-lifespan, selects it for new scopes, and drains the previous generation without
-restarting the server or its listener.
+holds one `HotReload` wrapper for its lifetime. By default, a reload starts a
+candidate's lifespan, selects it for new scopes, and drains the previous
+generation without restarting the server or its listener.
 
 ```python
 from asgi_hmr import HotReload
@@ -34,8 +34,8 @@ by that call. SSE is a long-lived HTTP scope; the next HTTP keepalive request
 selects the current generation again. Detached background tasks must be managed
 by the application's lifespan; they are not counted as request scopes.
 
-`reload(app)` serializes candidates, awaits `lifespan.startup.complete`, then
-atomically swaps `current`. The old generation drains independently. Exceptions,
+By default, `reload(app)` serializes candidates, awaits `lifespan.startup.complete`,
+then atomically swaps `current`. The old generation drains independently. Exceptions,
 `startup.failed`, startup timeout and caller cancellation keep the previous app
 selected and request candidate cleanup. Initial startup failure is reported to
 the server. Applications must implement ASGI3 lifespan; an arbitrary startup
@@ -45,6 +45,9 @@ exception is never treated as "lifespan unsupported".
 `app`, `state`, `active`, `closed` and `error`. The `closed` event is set only
 when all calls have returned and the lifespan task has ended. Shutdown errors
 remain visible through `error`.
+
+`current` is `None` while a reload without lifespan overlap has no available
+generation. The next successful reload restores it.
 
 If a lifespan exits unexpectedly after startup, the wrapper rejects new HTTP
 requests with 503 and new WebSockets before acceptance instead of invoking an
@@ -94,6 +97,50 @@ so their handlers cannot send a final body on an interrupted stream. The normal
 ASGI shutdown message then performs ordered cleanup. `await wrapper.shutdown()`
 provides the same idempotent cleanup when a server returns without delivering
 that message; repeated calls share one shutdown task.
+
+## Disabling lifespan overlap
+
+Overlapping lifespans require that a candidate can start while the previous
+generation still owns its resources, and that the previous generation's cleanup
+cannot undo the candidate's setup. This is an application contract, not a
+guarantee that ASGI provides for arbitrary startup and cleanup hooks.
+
+Opt out for generation resources that must be released before replacement:
+
+```python
+wrapper = HotReload(first_app, lifespan_overlap=False)
+```
+
+| Behavior | `lifespan_overlap=True` (default) | `lifespan_overlap=False` |
+| --- | --- | --- |
+| Candidate startup | Before the previous generation drains | After previous calls and lifespan cleanup finish |
+| New HTTP requests during replacement | Served by the previous generation until the swap | HTTP 503 until the candidate is ready |
+| Existing WS/SSE calls | Remain on their generation while the candidate serves | Drain first; overdue calls are cancelled before candidate startup |
+| Candidate startup failure | Previous generation stays selected | No active generation; a later reload can recover |
+| Server and listener | Retained | Retained |
+
+The serial path first stops selecting the previous generation for new calls,
+then applies the normal drain and cleanup policy. It waits for the lifespan task
+to return, not just its shutdown acknowledgement. New WebSockets are rejected
+before acceptance during the gap; new requests are not queued. `lifespan_shared`
+stays running across successful replacements and startup retries.
+
+Once the old generation has shut down, it cannot serve as a rollback target.
+After candidate startup failure or caller cancellation, a later `reload()` waits
+for any retained cleanup before starting another candidate. A cleanup error
+blocks further startup until the wrapper is restarted: the wrapper cannot assume
+that exclusive resources were released successfully. Cancellation-resistant
+cleanup can therefore delay a serial reload indefinitely.
+
+Trigger serial reloads from an external control task. A counted request must
+not await its own replacement, including indirectly through a child task, because
+replacement waits for that request to finish. A direct in-scope `reload()` is
+rejected before changing the selected generation.
+
+This option orders **ASGI lifespans**. It does not defer Python module execution,
+imports, monkey patches or `on_dispose` until old scopes drain. Resources created
+at import time or released by module disposal still need explicit ownership;
+the module isolation limits below apply in both modes.
 
 ## Shared and per-generation lifespans
 

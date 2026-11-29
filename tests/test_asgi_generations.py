@@ -5,7 +5,7 @@ import json
 import os
 import socket
 import unittest
-from contextlib import asynccontextmanager, nullcontext, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from contextvars import Context, ContextVar
 
 import httpx
@@ -846,6 +846,245 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(first.shutdowns, 1)
             finally:
                 cleanup.set()
+
+
+class SerialGenerationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_serial_reload_drains_sockets_and_full_lifespan_before_startup(self):
+        first, second, third = (Application(version) for version in ("one", "two", "three"))
+        shared = SharedLifespan()
+        cleanup_entered, cleanup_release = asyncio.Event(), asyncio.Event()
+        owner = None
+        events = []
+
+        def exclusive(app, *, hold_cleanup=False):
+            async def bound(scope, receive, send):
+                nonlocal owner
+                if scope["type"] != "lifespan":
+                    await app(scope, receive, send)
+                    return
+                self.assertIsNone(owner, "candidate startup overlapped prior cleanup")
+                owner = app.version
+                events.append(("startup", owner))
+                try:
+                    await app(scope, receive, send)
+                    if hold_cleanup:
+                        # The inner app has already sent shutdown.complete. Its
+                        # enclosing cleanup still owns the exclusive resource.
+                        cleanup_entered.set()
+                        await cleanup_release.wait()
+                finally:
+                    events.append(("cleanup", app.version))
+                    owner = None
+
+            return bound
+
+        async with running(exclusive(first, hold_cleanup=True), lifespan_shared=shared, lifespan_overlap=False) as (wrapper, client, ws_url, server):
+            initial = (await client.get("/")).json()
+            old = wrapper.current
+            assert old is not None
+            async with AsyncExitStack() as connections:
+                websocket = await connections.enter_async_context(connect(ws_url))
+                stream = await connections.enter_async_context(client.stream("GET", "/events"))
+                lines = stream.aiter_lines()
+                await sse_event(lines, 0)
+                reloading = asyncio.create_task(wrapper.reload(exclusive(second)))
+                try:
+                    await eventually(lambda: wrapper.current is None)
+                    self.assertEqual(old.active, 2)
+                    self.assertEqual(second.startups, 0)
+                    self.assertEqual((await client.get("/")).status_code, 503)
+                    with self.assertRaises(InvalidStatus) as rejected:
+                        async with connect(ws_url):
+                            self.fail("WebSocket accepted during serial reload")
+                    self.assertEqual(rejected.exception.response.status_code, 403)
+                    await websocket.send("still alive")
+                    self.assertEqual(json.loads(await websocket.recv())["version"], "one")
+                    shared.resource["tick"] = 1
+                    self.assertEqual((await sse_event(lines, 1))["version"], "one")
+                    await connections.aclose()
+                    await asyncio.wait_for(cleanup_entered.wait(), 2)
+                    self.assertEqual(first.shutdowns, 1)
+                    self.assertEqual(old.active, 0)
+                    self.assertFalse(old.closed.is_set())
+                    self.assertEqual(owner, "one")
+                    self.assertEqual(second.startups, 0)
+                    cleanup_release.set()
+                    await asyncio.wait_for(reloading, 2)
+                finally:
+                    cleanup_release.set()
+                    await connections.aclose()
+                    await asyncio.wait_for(reloading, 5)
+            response = (await client.get("/")).json()
+            self.assertEqual(response["version"], "two")
+            self.assertEqual((response["pid"], response["port"]), (initial["pid"], initial["port"]))
+            self.assertFalse(server.should_exit)
+            await wrapper.reload(exclusive(third))
+            self.assertEqual((await client.get("/")).json()["version"], "three")
+            self.assertEqual(events, [("startup", "one"), ("cleanup", "one"), ("startup", "two"), ("cleanup", "two"), ("startup", "three")])
+            self.assertEqual((shared.startups, shared.shutdowns), (1, 0))
+        self.assertIsNone(owner)
+        self.assertEqual(shared.shutdowns, 1)
+
+    async def test_serial_failed_start_leaves_a_gap_and_later_reload_recovers(self):
+        first = Application("one")
+        async with running(first, lifespan_overlap=False) as (wrapper, client, _, _):
+            for mode in ("failed", "raise"):
+                with self.subTest(startup=mode):
+                    candidate = Application("bad", startup=mode)
+                    with self.assertRaises((LifespanError, ValueError)):
+                        await wrapper.reload(candidate)
+                    self.assertIsNone(wrapper.current)
+                    self.assertEqual((await client.get("/")).status_code, 503)
+                    self.assertTrue(candidate.finished.is_set())
+                    self.assertEqual(first.shutdowns, 1)
+                    await wrapper.reload(Application("recovered"))
+                    self.assertEqual((await client.get("/")).json()["version"], "recovered")
+
+    async def test_serial_cancelled_reload_retains_owned_cleanup_before_retry(self):
+        cleanup_entered, cleanup_release = asyncio.Event(), asyncio.Event()
+        first, never_started, retry = Application("one"), Application("cancelled"), Application("retry")
+
+        async def held(scope, receive, send):
+            await first(scope, receive, send)
+            if scope["type"] == "lifespan":
+                cleanup_entered.set()
+                await cleanup_release.wait()
+
+        async with running(held, lifespan_overlap=False) as (wrapper, client, _, _):
+            reloading = asyncio.create_task(wrapper.reload(never_started))
+            retrying = None
+            try:
+                await asyncio.wait_for(cleanup_entered.wait(), 2)
+                reloading.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await reloading
+                self.assertEqual(never_started.startups, 0)
+                self.assertEqual((await client.get("/")).status_code, 503)
+                retrying = asyncio.create_task(wrapper.reload(retry))
+                await asyncio.sleep(0)
+                self.assertFalse(retrying.done())
+                self.assertEqual(retry.startups, 0)
+                self.assertEqual(len(wrapper.retired), 1)
+                cleanup_release.set()
+                await asyncio.wait_for(retrying, 2)
+                self.assertEqual((await client.get("/")).json()["version"], "retry")
+            finally:
+                cleanup_release.set()
+                await asyncio.gather(reloading, *(task for task in (retrying,) if task is not None), return_exceptions=True)
+
+    async def test_serial_retry_waits_for_failed_candidate_cleanup(self):
+        cleanup_entered, cleanup_release = asyncio.Event(), asyncio.Event()
+        retry = Application("retry")
+
+        async def failed(_scope, receive, _send):
+            await receive()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleanup_entered.set()
+                await cleanup_release.wait()
+
+        async with running(Application("one"), lifespan_overlap=False, startup_timeout=0.03, shutdown_timeout=0.03) as (wrapper, client, _, _):
+            retrying = None
+            try:
+                with self.assertLogs("asgi_hmr", "ERROR"), self.assertRaises(TimeoutError):
+                    await wrapper.reload(failed)
+                self.assertTrue(cleanup_entered.is_set())
+                self.assertEqual((await client.get("/")).status_code, 503)
+                retrying = asyncio.create_task(wrapper.reload(retry))
+                await asyncio.sleep(0)
+                self.assertFalse(retrying.done())
+                self.assertEqual(retry.startups, 0)
+                cleanup_release.set()
+                await asyncio.wait_for(retrying, 2)
+                self.assertEqual((await client.get("/")).json()["version"], "retry")
+            finally:
+                cleanup_release.set()
+                if retrying is not None:
+                    await asyncio.gather(retrying, return_exceptions=True)
+
+    async def test_serial_cleanup_error_prevents_candidate_and_future_startup(self):
+        candidate = Application("must not start")
+
+        async def failed(_scope, receive, send):
+            await receive()
+            await send({"type": "lifespan.startup.complete"})
+            await receive()
+            raise RuntimeError("exclusive resource cleanup failed")
+
+        async with running(failed, lifespan_overlap=False) as (wrapper, client, _, _):
+            with self.assertLogs("asgi_hmr", "ERROR"), self.assertRaisesRegex(LifespanError, "restart required"):
+                await wrapper.reload(candidate)
+            with self.assertRaisesRegex(LifespanError, "restart required"):
+                await wrapper.reload(candidate)
+            self.assertEqual(candidate.startups, 0)
+            self.assertEqual((await client.get("/")).status_code, 503)
+
+    async def test_serial_shutdown_during_drain_prevents_candidate_startup(self):
+        cleanup_entered, cleanup_release = asyncio.Event(), asyncio.Event()
+        first, candidate = Application("one"), Application("must not start")
+        shared = SharedLifespan()
+
+        async def held(scope, receive, send):
+            await first(scope, receive, send)
+            if scope["type"] == "lifespan":
+                cleanup_entered.set()
+                await cleanup_release.wait()
+
+        async with running(held, lifespan_shared=shared, lifespan_overlap=False) as (wrapper, _, _, _):
+            reloading = asyncio.create_task(wrapper.reload(candidate))
+            closing = None
+            try:
+                await asyncio.wait_for(cleanup_entered.wait(), 2)
+                closing = asyncio.create_task(wrapper.shutdown())
+                await asyncio.sleep(0)
+                cleanup_release.set()
+                with self.assertRaisesRegex(RuntimeError, "shut down while draining"):
+                    await reloading
+                await asyncio.wait_for(closing, 2)
+                self.assertEqual(candidate.startups, 0)
+                self.assertEqual((first.shutdowns, shared.shutdowns), (1, 1))
+            finally:
+                cleanup_release.set()
+                await asyncio.gather(reloading, *(task for task in (closing,) if task is not None), return_exceptions=True)
+
+    async def test_serial_request_cannot_wait_for_its_own_drain_even_with_reload_locked(self):
+        entered, attempt_reload = asyncio.Event(), asyncio.Event()
+        first, next_app, inner_candidate = Application("one"), Application("two"), Application("inner")
+        rejected = []
+
+        async def app(scope, receive, send):
+            if scope["type"] == "http" and scope["path"] == "/reload":
+                entered.set()
+                await attempt_reload.wait()
+                try:
+                    await wrapper.reload(inner_candidate)
+                except RuntimeError as error:
+                    rejected.append(str(error))
+            await first(scope, receive, send)
+
+        async with running(app, lifespan_overlap=False) as (wrapper, client, _, _):
+            attempt_reload.set()
+            self.assertEqual((await client.get("/reload")).status_code, 200)
+            self.assertEqual(first.shutdowns, 0)
+            attempt_reload.clear()
+            entered.clear()
+            request = asyncio.create_task(client.get("/reload"))
+            reloading = None
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                reloading = asyncio.create_task(wrapper.reload(next_app))
+                await eventually(lambda: wrapper.current is None)
+                attempt_reload.set()
+                self.assertEqual((await asyncio.wait_for(request, 2)).status_code, 200)
+                await asyncio.wait_for(reloading, 2)
+                self.assertEqual(inner_candidate.startups, 0)
+                self.assertEqual(len(rejected), 2)
+                self.assertTrue(all("active application scope" in error for error in rejected))
+                self.assertEqual((await client.get("/")).json()["version"], "two")
+            finally:
+                attempt_reload.set()
+                await asyncio.gather(request, *(task for task in (reloading,) if task is not None), return_exceptions=True)
 
 
 if __name__ == "__main__":

@@ -87,6 +87,26 @@ it. Existing WebSockets and SSE responses retain their original app and resource
 retired generations shut down independently after their calls return. A failed
 candidate leaves the previous app selected.
 
+If the app requires old cleanup to finish before new startup, opt out of lifespan
+overlap while keeping generation mode and the same server/listener:
+
+```sh
+uvicorn-hmr main:app --generations --no-lifespan-overlap
+```
+
+The wrapper stops dispatching new calls, drains old WS/SSE/HTTP scopes, completes
+the old generation's lifespan cleanup, then starts the candidate. New HTTP
+requests receive 503 and new WebSockets are rejected before acceptance during
+this interval. Long-lived scopes use the configured drain deadline. There is no
+rollback to an already closed generation: if startup fails, requests remain
+unavailable until a later source change starts a valid candidate. Failed cleanup
+requires a wrapper restart. Shared lifespan remains active across replacements.
+
+This flag controls ASGI lifespan ordering only. Python module reload and
+`on_dispose` still run before the wrapper receives the candidate; import-time
+side effects are outside this guarantee. `--lifespan-overlap` is the default
+within `--generations`; `--no-lifespan-overlap` requires `--generations`.
+
 The app's ordinary lifespan runs per generation. Use
 `--lifespan-shared resources:lifespan` for a separate ASGI lifespan callable that
 runs once per wrapper/event loop. Move pools, samplers or watchers that must

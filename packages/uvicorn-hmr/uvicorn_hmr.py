@@ -24,11 +24,14 @@ def main(
     reload: Annotated[bool, Option("--reload", hidden=True)] = False,  # noqa: FBT002
     *,
     generations: Annotated[bool, Option("--generations", help="Experimental: swap ASGI applications and drain old connections without restarting Uvicorn")] = False,
+    lifespan_overlap: Annotated[bool, Option("--lifespan-overlap/--no-lifespan-overlap", help="With --generations, allow candidate startup before the previous generation finishes cleanup")] = True,
     lifespan_shared: Annotated[str | None, Option(help="ASGI lifespan callable (module:attr) started once with --generations")] = None,
     startup_timeout: Annotated[float, Option(min=0.001, help="Generation lifespan startup timeout in seconds")] = 30,
     shutdown_timeout: Annotated[float, Option(min=0.001, help="Generation lifespan cleanup timeout in seconds")] = 30,
     drain_timeout: Annotated[float, Option(min=0, help="Seconds to drain a retired generation before closing its connections")] = 30,
 ):
+    if not lifespan_overlap and not generations:
+        raise BadParameter("--no-lifespan-overlap requires --generations")
     shared_module, _, shared_attr = (lifespan_shared or "").rpartition(":")
     if lifespan_shared is not None and (not generations or not shared_module or not shared_attr or ":" in shared_module):
         raise BadParameter("--lifespan-shared requires --generations and a module:attr callable")
@@ -228,6 +231,7 @@ def main(
 
         class _Server(Server):
             should_exit = state(False, context=HMR_CONTEXT)  # noqa: FBT003
+            _hmr_shutdown_started = False
 
             async def _serve(self, sockets=None):
                 # Uvicorn can replay SIGTERM as soon as this method returns.
@@ -243,7 +247,7 @@ def main(
                     # The outer finally observes cleanup errors after Uvicorn replays its signals.
                     with suppress(Exception):
                         await wrapper.shutdown()
-                elif wrapper.current is not None:
+                elif not self._hmr_shutdown_started:
                     await self.shutdown(sockets)
 
             def handle_exit(self, sig, frame):
@@ -274,6 +278,7 @@ def main(
                     wrapper.stop_accepting()
                 if refresh:
                     _try_refresh()
+                self._hmr_shutdown_started = True
                 return await super().shutdown(sockets)
 
             async def _wait_tasks_to_complete(self):
@@ -333,6 +338,7 @@ def main(
                 wrapper = HotReload(
                     reloader.app,
                     lifespan_shared=shared,
+                    lifespan_overlap=lifespan_overlap,
                     startup_timeout=startup_timeout,
                     shutdown_timeout=shutdown_timeout,
                     drain_timeout=drain_timeout,
