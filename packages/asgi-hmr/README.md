@@ -59,8 +59,10 @@ underneath them; the wrapper cannot restore those resources.
 
 At the drain deadline, the wrapper attempts to close accepted WebSockets with
 code **1012** and cancels remaining calls. A stalled send or disconnected peer
-can prevent delivery of the close frame. If a stalled write prevents the forced
-close from starting, the cancelled handler can still send its own close frame.
+can prevent delivery of the close frame. If a data send stalls before the
+forced close can start, the cancelled handler can still send its own close
+frame. If cancellation interrupts a close inside send middleware, the wrapper
+rejects a retry.
 A close before acceptance follows ASGI's HTTP 403 rejection semantics. The
 wrapper serializes sends and forwards response bodies without buffering. If
 cancellation interrupts an SSE response, Uvicorn aborts the connection and the
