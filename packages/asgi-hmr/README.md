@@ -66,8 +66,10 @@ frame. If cancellation interrupts a close inside send middleware, the wrapper
 rejects a retry.
 A close before acceptance follows ASGI's HTTP 403 rejection semantics. The
 wrapper serializes sends and forwards response bodies without buffering. If
-cancellation interrupts an SSE response, Uvicorn aborts the connection and the
-client sees an incomplete HTTP response.
+cancellation interrupts an SSE response, Uvicorn closes the connection. For a
+chunked HTTP/1.1 response, the missing final chunk tells the client the stream
+ended early. For a close-delimited response, such as HTTP/1.0 without
+`Content-Length`, the same EOF also signals normal completion.
 
 Cancellation is cooperative. Tasks which ignore it retain their generation
 resources until they actually return, with a diagnostic. Synchronous blocking
