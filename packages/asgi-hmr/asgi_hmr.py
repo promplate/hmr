@@ -349,6 +349,13 @@ class HotReload:
         """Close scope/reload admission before a server starts its request wait."""
         self._closing = True
 
+    def expire_http_calls(self):
+        """Reject further HTTP sends when the server's drain deadline expires."""
+        for generation in self.retired + ((self.current,) if self.current is not None else ()):
+            for call in generation._calls:
+                if call.kind == "http":
+                    call.expired = True
+
     def _start_shutdown(self):
         self.stop_accepting()
         if self._shutdown_task is None:

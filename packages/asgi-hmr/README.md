@@ -79,7 +79,9 @@ actually exits, provided the host keeps the event loop running. The Uvicorn
 adapter awaits this cleanup before leaving its loop, including failed startup.
 
 Server adapters can call synchronous `wrapper.stop_accepting()` before waiting
-for connections, preventing new scopes and in-flight reload commits. The normal
+for connections, preventing new scopes and in-flight reload commits. At the
+drain deadline, call `wrapper.expire_http_calls()` before cancelling requests
+so their handlers cannot send a final body on an interrupted stream. The normal
 ASGI shutdown message then performs ordered cleanup. `await wrapper.shutdown()`
 provides the same idempotent cleanup when a server returns without delivering
 that message; repeated calls share one shutdown task.

@@ -143,6 +143,11 @@ def make_app(version, marker, bound):
                             return
                     except TimeoutError:
                         pass
+            except asyncio.CancelledError:
+                try:
+                    await send({"type": "http.response.body", "body": b"data: final\\n\\n", "more_body": False})
+                except OSError:
+                    record("sse_final_rejected", version)
             except OSError:
                 pass
             finally:
@@ -391,6 +396,21 @@ class GenerationStartupFailureTests(GenerationCLITestCase):
 
 @unittest.skipIf(sys.platform == "win32", "Windows terminate does not request graceful ASGI shutdown")
 class GenerationShutdownTests(GenerationCLITestCase):
+    async def test_shutdown_deadline_rejects_final_sse_body(self):
+        await self.start_server(drain_timeout=0)
+        async with self.client.stream("GET", "/events") as response:
+            lines = response.aiter_lines()
+            await self.sse_snapshot(lines, "one")
+            self.process.terminate()
+            with self.assertRaises(httpx.RemoteProtocolError):
+                async for line in lines:
+                    self.assertNotEqual(line, "data: final")
+
+        await asyncio.wait_for(self.process.wait(), 8)
+        records = self.records()
+        self.assertIn(["sse_final_rejected", "one"], records)
+        self.assertLess(records.index(["sse_exit", "one"]), records.index(["stop", "one"]))
+
     async def test_signal_during_startup_rollback_preserves_cleanup_order(self):
         self.write_app("fail_cleanup")
         release = self.root / "release-cleanup"
