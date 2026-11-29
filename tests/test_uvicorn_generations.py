@@ -295,9 +295,10 @@ class GenerationOptionTests(unittest.TestCase):
         from typer.testing import CliRunner
         from uvicorn_hmr import app
 
-        result = CliRunner().invoke(app, ["main:app", "--no-lifespan-overlap"])
+        result = CliRunner().invoke(app, ["main:app", "--no-lifespan-overlap"], env={"FORCE_COLOR": "1"})
         self.assertEqual(result.exit_code, 2)
-        self.assertIn("--no-lifespan-overlap requires --generations", result.output)
+        output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+        self.assertIn("--no-lifespan-overlap requires --generations", output)
 
 
 class SerialWatcherGenerationTests(GenerationCLITestCase):
