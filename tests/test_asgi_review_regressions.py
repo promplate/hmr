@@ -56,9 +56,19 @@ async def lifespan(wrapper):
     incoming = asyncio.Queue()
     outgoing = asyncio.Queue()
     task = asyncio.create_task(wrapper({"type": "lifespan", "state": {}}, incoming.get, outgoing.put))
+    # Wake the receiver if the wrapper exits before sending a protocol reply.
+    task.add_done_callback(outgoing.put_nowait)
+
+    async def response(phase: str):
+        message = await asyncio.wait_for(outgoing.get(), 5)
+        if message is task:
+            task.result()
+            raise AssertionError(f"Lifespan exited without a {phase} response")
+        return message
+
     incoming.put_nowait({"type": "lifespan.startup"})
     try:
-        message = await asyncio.wait_for(outgoing.get(), 5)
+        message = await response("startup")
         assert message["type"] == "lifespan.startup.complete", message
     except (Exception, asyncio.CancelledError):
         # A failed startup ends the protocol. Bound cleanup if the task suppresses cancellation.
@@ -70,12 +80,19 @@ async def lifespan(wrapper):
         yield wrapper
     finally:
         incoming.put_nowait({"type": "lifespan.shutdown"})
-        message = await asyncio.wait_for(outgoing.get(), 5)
+        message = await response("shutdown")
         assert message["type"] in {"lifespan.shutdown.complete", "lifespan.shutdown.failed"}
         await asyncio.wait_for(task, 5)
 
 
 class CleanupRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_second_lifespan_reports_the_wrapper_error(self):
+        wrapper = HotReload(Application())
+        async with lifespan(wrapper):
+            with self.assertRaisesRegex(RuntimeError, "one lifespan"):
+                async with lifespan(wrapper):
+                    self.fail("Second lifespan started")
+
     async def test_initial_startup_cannot_commit_after_shutdown(self):
         async def check(shutdown_first):
             entered, release = asyncio.Event(), asyncio.Event()
