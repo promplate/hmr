@@ -102,6 +102,8 @@ def make_app(version, marker, bound):
                     assert not scope["state"]["shared"]["closed"]
                 resource["closed"] = True
                 record("stop", version)
+                if version == "fail_cleanup" and Path("fail-rollback").exists():
+                    raise RuntimeError("rollback flush failed")
             await send({"type": "lifespan.shutdown.complete"})
         elif scope["type"] == "websocket":
             await receive()
@@ -391,12 +393,23 @@ class GenerationStartupFailureTests(GenerationCLITestCase):
 class GenerationShutdownTests(GenerationCLITestCase):
     async def test_signal_during_startup_rollback_preserves_cleanup_order(self):
         self.write_app("fail_cleanup")
-        await self.start_server(wait_started=False, shutdown_timeout=0.05)
-        await self.until(lambda: "Application startup failed" in self.logs())
-        self.process.terminate()
-        (self.root / "release-cleanup").touch()
-        await asyncio.wait_for(self.process.wait(), 8)
-        self.assertEqual(self.records()[-2:], [["stop", "fail_cleanup"], ["shared_stop", "shared"]])
+        release = self.root / "release-cleanup"
+
+        async def stop_during_rollback():
+            log_start = len(self.logs())
+            await self.start_server(wait_started=False, shutdown_timeout=0.05)
+            await self.until(lambda: "Application startup failed" in self.logs()[log_start:])
+            self.process.terminate()
+            release.touch()
+            status = await asyncio.wait_for(self.process.wait(), 8)
+            release.unlink()
+            self.assertEqual(self.records()[-2:], [["stop", "fail_cleanup"], ["shared_stop", "shared"]])
+            return status
+
+        status = await stop_during_rollback()
+        (self.root / "fail-rollback").touch()
+        self.assertEqual(await stop_during_rollback(), status)
+        self.assertIn("rollback flush failed", self.logs())
 
     async def test_signal_during_candidate_acknowledgement_closes_admission(self):
         await self.start_server()

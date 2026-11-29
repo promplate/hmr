@@ -235,7 +235,9 @@ def main(
                 if wrapper is None or self.force_exit:
                     return
                 if not self.started:
-                    await wrapper.shutdown()
+                    # The outer finally observes cleanup errors after Uvicorn replays its signals.
+                    with suppress(Exception):
+                        await wrapper.shutdown()
                 elif wrapper.current is not None:
                     await self.shutdown(sockets)
 
