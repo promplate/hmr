@@ -75,6 +75,79 @@ uvicorn-hmr main:app
 
 Everything will work as-expected, but with **hot** module reloading.
 
+## Experimental application generations
+
+```sh
+uvicorn-hmr main:app --generations --drain-timeout 30
+```
+
+This opt-in mode uses [`asgi-hmr`](../asgi-hmr/) to keep the Uvicorn server and
+listener alive. A candidate must finish lifespan startup before new scopes use
+it. Existing WebSockets and SSE responses retain their original app and resources;
+retired generations shut down independently after their calls return. A failed
+candidate leaves the previous app selected.
+
+If the app requires old cleanup to finish before new startup, opt out of lifespan
+overlap while keeping generation mode and the same server/listener:
+
+```sh
+uvicorn-hmr main:app --generations --no-lifespan-overlap
+```
+
+The wrapper stops dispatching new calls, drains old WS/SSE/HTTP scopes, completes
+the old generation's lifespan cleanup, then starts the candidate. New HTTP
+requests receive 503 and new WebSockets are rejected before acceptance during
+this interval. Long-lived scopes use the configured drain deadline. There is no
+rollback to an already closed generation: if startup fails, requests remain
+unavailable until a later source change starts a valid candidate. Failed cleanup
+requires a wrapper restart. Shared lifespan remains active across replacements.
+
+This flag controls ASGI lifespan ordering only. Python module reload and
+`on_dispose` still run before the wrapper receives the candidate; import-time
+side effects are outside this guarantee. `--lifespan-overlap` is the default
+within `--generations`; `--no-lifespan-overlap` requires `--generations`.
+
+The app's ordinary lifespan runs per generation. Use
+`--lifespan-shared resources:lifespan` for a separate ASGI lifespan callable that
+runs once per wrapper/event loop. Move pools, samplers or watchers that must
+not overlap into this explicit shared lifecycle. State is shallow-copied from
+shared lifespan to generation lifespan, then to each request.
+
+`--startup-timeout`, `--shutdown-timeout` and `--drain-timeout` default to 30
+seconds. At the drain deadline, the wrapper attempts a 1012 WebSocket close and
+cancels unfinished HTTP streams. The deadline also bounds the server's final
+graceful request wait, rounded up to whole seconds. At shutdown, the adapter
+closes reload admission before waiting for connections and requests cancellation
+only once per unfinished task, allowing its cleanup to finish before lifespan
+shutdown. Cancellation must be cooperative; this is not a hard process-exit
+deadline. `--refresh` still explicitly asks browser clients to refresh after a
+successful swap.
+
+If a generation's lifespan exits unexpectedly, new requests are rejected until
+a healthy candidate replaces it. A shared lifespan failure requires restarting
+the wrapper/process. If Uvicorn returns after successful initial startup without
+delivering lifespan shutdown, the adapter still performs ordered cleanup.
+After failed initial startup, it likewise keeps the event loop alive for any
+retained rollback tasks, so shared resources close after generation cleanup.
+
+This is an asyncio/ASGI3 prototype requiring lifespan support. It preserves
+connection and resource ownership, not module snapshots: old functions can
+read new globals, new monkey patches and shared mutable values. `on_dispose`
+runs before old scopes drain, so generation resources must be closed in their
+lifespan. Read the [full lifecycle and isolation contract](../asgi-hmr/) before
+enabling overlap in an existing application.
+
+Both packages live in this repository and use the published `hmr` dependency:
+
+```sh
+uv sync --all-packages
+uv run python -m unittest discover -s tests -v
+```
+
+The same tests run in the existing CI matrix and cover real TCP WebSocket/SSE
+connections, actual source edits, startup rollback, multiple retiring generations,
+drain deadlines, changes during startup and final process shutdown.
+
 ## CLI Arguments
 
 I haven't copied all the configurable options from `uvicorn`. But contributions are welcome!
