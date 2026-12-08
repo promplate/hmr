@@ -226,8 +226,6 @@ def main(
             file: Path = self._ReactiveModule__file  # type: ignore
             on_dispose(lambda: logger.info("Reloading module '%s' from %s", self.__name__, _display_path(file)), str(file))
 
-    __load.method = patched_load
-
     logger = getLogger("uvicorn.error")
 
     need_restart = True
@@ -254,9 +252,11 @@ def main(
                         finish.clear()
                         server = None
 
-    run(main())
-
-    __load.method = original_load
+    __load.method = patched_load
+    try:
+        run(main())
+    finally:
+        __load.method = original_load
 
 
 def _display_path(path: str | Path):
