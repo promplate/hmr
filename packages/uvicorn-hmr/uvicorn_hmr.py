@@ -1,10 +1,11 @@
 import sys
 from collections.abc import Callable
+from math import ceil
 from pathlib import Path
 from time import time
 from typing import TYPE_CHECKING, Annotated, override
 
-from typer import Argument, Option, Typer, secho
+from typer import Argument, BadParameter, Option, Typer, secho
 
 app = Typer(help="Hot Module Replacement for Uvicorn", add_completion=False, pretty_exceptions_enable=False, rich_markup_mode="markdown")
 
@@ -21,7 +22,19 @@ def main(
     refresh: Annotated[bool, Option("--refresh", help="Enable automatic browser page refreshing with `fastapi-reloader` (requires installation)")] = False,  # noqa: FBT002
     clear: Annotated[bool, Option("--clear", help="Clear the terminal before restarting the server")] = False,  # noqa: FBT002
     reload: Annotated[bool, Option("--reload", hidden=True)] = False,  # noqa: FBT002
+    *,
+    generations: Annotated[bool, Option("--generations", help="Experimental: swap ASGI applications and drain old connections without restarting Uvicorn")] = False,
+    lifespan_overlap: Annotated[bool, Option("--lifespan-overlap/--no-lifespan-overlap", help="With --generations, allow candidate startup before the previous generation finishes cleanup")] = True,
+    lifespan_shared: Annotated[str | None, Option(help="ASGI lifespan callable (module:attr) started once with --generations")] = None,
+    startup_timeout: Annotated[float, Option(min=0.001, help="Generation lifespan startup timeout in seconds")] = 30,
+    shutdown_timeout: Annotated[float, Option(min=0.001, help="Generation lifespan cleanup timeout in seconds")] = 30,
+    drain_timeout: Annotated[float, Option(min=0, help="Seconds to drain a retired generation before closing its connections")] = 30,
 ):
+    if not lifespan_overlap and not generations:
+        raise BadParameter("--no-lifespan-overlap requires --generations")
+    shared_module, _, shared_attr = (lifespan_shared or "").rpartition(":")
+    if lifespan_shared is not None and (not generations or not shared_module or not shared_attr or ":" in shared_module):
+        raise BadParameter("--lifespan-shared requires --generations and a module:attr callable")
     if reload:
         secho("\nWarning: The `--reload` flag is deprecated in favor of `--refresh` to avoid ambiguity.\n", fg="yellow")
         refresh = reload  # For backward compatibility, map reload to refresh
@@ -52,7 +65,7 @@ def main(
             fg="red",
         )
 
-    from asyncio import FIRST_COMPLETED, CancelledError, Event, Future, ensure_future, run, sleep, wait
+    from asyncio import FIRST_COMPLETED, CancelledError, Event, Future, ensure_future, run, sleep, timeout, wait
     from contextlib import suppress
     from functools import cache, wraps
     from importlib import import_module
@@ -69,6 +82,12 @@ def main(
     if cwd not in sys.path:
         sys.path.insert(0, cwd)
 
+    def shutting_down():
+        # The flag can change inside a synchronous signal handler, which cannot
+        # schedule an async reload. Do not subscribe the reload computation.
+        with HMR_CONTEXT.leaf.untrack():
+            return server is not None and server.should_exit
+
     class Reloader(AsyncReloader):
         def __init__(self):
             super().__init__(str(file), [str(file), *reload_include], reload_exclude)
@@ -79,20 +98,46 @@ def main(
 
         async def __run(self):
             nonlocal need_restart
-            if server:
+            if generations and shutting_down():
+                return self.app
+            if server and not generations:
                 logger.warning("Application '%s' has changed. Restarting server...", slug)
                 self.ready.clear()
                 await main_loop_started.wait()
-                need_restart = True  # serve again once this reload-driven shutdown finishes
+                need_restart = True
                 server.should_exit = True
                 await finish.wait()
-            with self.error_filter:
-                self.app = getattr(import_module(module), attr)
+            swapping = generations and server is not None
+            if swapping:
+                # Buffer filesystem changes until candidate startup finishes.
+                main_loop_started.clear()
+            try:
+                candidate = getattr(import_module(module), attr)
                 if refresh:
-                    self.app = _try_patch(self.app)
+                    if not generations:
+                        # Restart mode can serve the imported app when browser refresh is unavailable.
+                        self.app = candidate
+                    candidate = _try_patch(candidate)
+                if swapping:
+                    assert wrapper is not None
+                    logger.warning("Application '%s' has changed. Starting a new generation...", slug)
+                    await wrapper.reload(candidate)
+                    if refresh:
+                        _try_refresh()
+                self.app = candidate
                 watched_paths = [Path(p).resolve() for p in self.includes]  # noqa: ASYNC240
                 if all(is_relative_to_any(path, self._ignored_paths) or not is_relative_to_any(path, watched_paths) for path in ReactiveModule.instances):
                     logger.error("No files to watch for changes. The server will never reload.")
+            except CancelledError:
+                raise
+            except BaseException:
+                if not hasattr(self, "app"):
+                    raise
+                with self.error_filter:
+                    raise
+            finally:
+                if swapping and server is not None and not shutting_down():
+                    main_loop_started.set()
             return self.app
 
         async def run(self):
@@ -158,6 +203,8 @@ def main(
 
         @override
         def on_changes(self, files: set[Path]):
+            if generations and shutting_down():
+                return
             files = {path for path in files if not is_relative_to_any(path, self._ignored_paths)}
             if files.intersection(ReactiveModule.instances) or files.intersection(path for path, s in fs_signals.items() if s.subscribers):
                 if clear:
@@ -184,10 +231,30 @@ def main(
 
         class _Server(Server):
             should_exit = state(False, context=HMR_CONTEXT)  # noqa: FBT003
+            _hmr_shutdown_started = False
+
+            async def _serve(self, sockets=None):
+                # Uvicorn can replay SIGTERM as soon as this method returns.
+                try:
+                    await super()._serve(sockets)
+                finally:
+                    await self.finish_early_shutdown(sockets)
+
+            async def finish_early_shutdown(self, sockets=None):
+                if wrapper is None or self.force_exit:
+                    return
+                if not self.started:
+                    # The outer finally observes cleanup errors after Uvicorn replays its signals.
+                    with suppress(Exception):
+                        await wrapper.shutdown()
+                elif not self._hmr_shutdown_started:
+                    await self.shutdown(sockets)
 
             def handle_exit(self, sig, frame):
                 if self.force_exit and sig == SIGINT:
                     raise KeyboardInterrupt  # allow immediate shutdown on third interrupt
+                if self.started and wrapper is not None:
+                    wrapper.stop_accepting()
                 return super().handle_exit(sig, frame)
 
             async def main_loop(self):
@@ -204,15 +271,36 @@ def main(
 
                 await wait((until(lambda: self.should_exit), ensure_future(ticking())), return_when=FIRST_COMPLETED)
 
-            if refresh:
-
-                def shutdown(self, sockets=None):
+            async def shutdown(self, sockets=None):
+                if generations:
+                    main_loop_started.clear()
+                    assert wrapper is not None
+                    wrapper.stop_accepting()
+                if refresh:
                     _try_refresh()
-                    return super().shutdown(sockets)
+                self._hmr_shutdown_started = True
+                return await super().shutdown(sockets)
 
-                def _wait_tasks_to_complete(self):
+            async def _wait_tasks_to_complete(self):
+                if refresh:
                     _try_refresh()
-                    return super()._wait_tasks_to_complete()
+                if not generations:
+                    await super()._wait_tasks_to_complete()
+                    return
+                try:
+                    async with timeout(ceil(drain_timeout)):
+                        await super()._wait_tasks_to_complete()
+                except TimeoutError:
+                    logger.error("Cancel %s running task(s), timeout graceful shutdown exceeded", len(self.server_state.tasks))
+                    assert wrapper is not None
+                    wrapper.expire_http_calls()
+                    # A retired generation may already be cancelling a scope.
+                    # Deliver cancellation once, preserving its awaited finally
+                    # cleanup before normal lifespan.shutdown releases resources.
+                    for task in tuple(self.server_state.tasks):
+                        if not task.done() and not task.cancelling():
+                            task.cancel(msg="Task cancelled, timeout graceful shutdown exceeded")
+                    await super()._wait_tasks_to_complete()
 
         return _Server, Config
 
@@ -232,21 +320,59 @@ def main(
 
     need_restart = True
     server = None
+    wrapper = None
     finish = Event()
 
     async def main():
-        nonlocal need_restart, server
+        nonlocal need_restart, server, wrapper
 
         async with Reloader() as reloader:
+            if generations:
+                from asgi_hmr import HotReload
+
+                shared = None
+                if lifespan_shared:
+                    shared = getattr(import_module(shared_module), shared_attr)
+                    if not isinstance(shared, Callable):
+                        raise BadParameter(f"{lifespan_shared} must be an ASGI lifespan callable", param_hint="--lifespan-shared")
+                wrapper = HotReload(
+                    reloader.app,
+                    lifespan_shared=shared,
+                    lifespan_overlap=lifespan_overlap,
+                    startup_timeout=startup_timeout,
+                    shutdown_timeout=shutdown_timeout,
+                    drain_timeout=drain_timeout,
+                )
             while need_restart:
                 need_restart = False
                 with reloader.error_filter:
                     await reloader.ready.wait()
                     _Server, Config = lazy_import_from_uvicorn()  # noqa: N806
-                    server = _Server(Config(reloader.app, host, port, env_file=env_file, log_level=log_level))
+                    server = _Server(
+                        Config(
+                            wrapper or reloader.app,
+                            host,
+                            port,
+                            env_file=env_file,
+                            log_level=log_level,
+                            lifespan="on" if generations else "auto",
+                            # Generation mode owns the deadline above, avoiding
+                            # Uvicorn's unconditional second task cancellation.
+                            timeout_graceful_shutdown=None,
+                        )
+                    )
                     try:
-                        await server.serve()
-                        main_loop_started.clear()
+                        try:
+                            await server.serve()
+                            # Uvicorn 0.24 serves directly, without the _serve hook.
+                            await server.finish_early_shutdown()
+                        finally:
+                            main_loop_started.clear()
+                            if wrapper is not None and not server.force_exit:
+                                # startup.failed wakes Uvicorn before retained cleanup
+                                # returns. Newer Uvicorn raises SystemExit here, so
+                                # preserve ordered cleanup on both return and error.
+                                await wrapper.shutdown()
                     except KeyboardInterrupt:
                         break
                     finally:

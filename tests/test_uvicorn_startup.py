@@ -58,6 +58,30 @@ async def app(scope, receive, send):
 """
 
 
+class RefreshStartupTests(unittest.TestCase):
+    def test_refresh_import_failure_before_first_startup(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "fastapi_reloader.py").write_text('raise ImportError("refresh package unavailable")\n')
+            (root / "main.py").write_text(APP)
+            (root / "config.txt").write_text("fail")
+            (root / "release-1").touch()
+            for flags in ((), ("--generations",)):
+                with self.subTest(flags=flags):
+                    result = subprocess.run(
+                        [sys.executable, "-m", "uvicorn_hmr", "main:app", "--refresh", "--port", "0", *flags],
+                        cwd=root,
+                        env={**os.environ, "PYTHONPATH": str(PACKAGE), "NO_HMR_DAEMON": "1"},
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        check=False,
+                    )
+                    self.assertIn("refresh package unavailable", result.stderr)
+                    self.assertNotIn("AttributeError", result.stderr)
+                    self.assertEqual("expected test failure" in result.stderr, not flags, result.stderr)
+
+
 class StartupWatchTests(unittest.TestCase):
     def setUp(self):
         self.expected_startup_failure = False

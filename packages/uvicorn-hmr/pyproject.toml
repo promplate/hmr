@@ -13,6 +13,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
+    "asgi-hmr~=0.0.1",
     "hmr~=0.7.0",
     "typer-slim>=0.15.4,<1",
     "uvicorn>=0.24.0",
@@ -36,4 +37,5 @@ all = [
 ]
 
 [tool.uv.sources]
+asgi-hmr = { workspace = true }
 fastapi-reloader = { workspace = true }
