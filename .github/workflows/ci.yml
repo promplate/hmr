@@ -37,7 +37,7 @@ jobs:
         if: runner.os != 'Windows' || matrix.py != '3.15'
         run: |
             uv sync --all-packages
-      - name: Test Uvicorn startup watching
+      - name: Test ASGI generations and Uvicorn startup watching
         run: python -m unittest discover -s tests -v
       - name: Linting
         run: |
@@ -58,6 +58,7 @@ jobs:
     strategy:
       matrix:
         dir:
+          - asgi-hmr
           - uvicorn-hmr
           - fastapi-reloader
           - hmr-daemon
