@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import URLError
 from urllib.request import urlopen
 
@@ -56,6 +57,22 @@ async def app(scope, receive, send):
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": json.dumps(state).encode()})
 """
+
+
+class LoaderCleanupTests(unittest.TestCase):
+    def test_watcher_error_restores_module_loader(self):
+        from reactivity.hmr.core import ReactiveModule
+
+        loader = vars(ReactiveModule)["_ReactiveModule__load"]
+        original = loader.method
+        self.addCleanup(setattr, loader, "method", original)
+        with tempfile.TemporaryDirectory() as root, patch.object(sys, "path", [root, str(PACKAGE), *sys.path]), patch.object(sys, "meta_path", sys.meta_path.copy()):
+            from uvicorn_hmr import main
+
+            Path(root, "loader_test_app.py").touch()
+            with patch("watchfiles.awatch", side_effect=OSError("watcher unavailable")), self.assertRaisesRegex(OSError, "watcher unavailable"):
+                main("loader_test_app:app")
+        self.assertIs(loader.method, original)
 
 
 class StartupWatchTests(unittest.TestCase):
