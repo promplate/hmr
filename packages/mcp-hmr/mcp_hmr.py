@@ -2,7 +2,7 @@ import sys
 from argparse import SUPPRESS, ArgumentParser
 from asyncio import TaskGroup, gather, run
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, suppress
 from importlib import import_module
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec, module_from_spec
@@ -71,7 +71,6 @@ def _notifier(app):
                 await gather(publisher.notify_tools_changed(), publisher.notify_resources_changed(), publisher.notify_prompts_changed())
             except Exception:
                 print_exc()
-        # A disconnect during a reload shouldn't delay or interrupt another client.
         await gather(*(send(c) for c in connections), return_exceptions=True)
 
     return notify
@@ -141,7 +140,9 @@ async def mcp_server(target: str) -> AsyncIterator["FastMCP"]:
         update(app)
         # The 1.x SDK caches tool schemas until the next tools/list, even for a proxy.
         getattr(base._mcp_server, "_tool_cache", {}).clear()  # noqa: SLF001
-        tasks.create_task(notify())
+        # Every broadcast invalidates all three lists. Replace blocked sends and cancel the last one on shutdown.
+        pending.close()
+        pending.callback(tasks.create_task(notify()).cancel)
 
     async with AsyncExitStack() as stack:
         reloader = AsyncReloader(".")
@@ -151,6 +152,7 @@ async def mcp_server(target: str) -> AsyncIterator["FastMCP"]:
         call_pre_reload_hooks()
         module = _load_module(name)
         tasks = await stack.enter_async_context(TaskGroup())
+        pending = stack.enter_context(ExitStack())
         reload_app = stack.enter_context(HMR_CONTEXT.effect(refresh, call_immediately=False))
         with reloader.error_filter:
             reload_app()
