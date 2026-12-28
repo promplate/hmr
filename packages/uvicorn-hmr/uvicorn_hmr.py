@@ -252,8 +252,8 @@ def main(
                         finish.clear()
                         server = None
 
-    __load.method = patched_load
     try:
+        __load.method = patched_load
         run(main())
     finally:
         __load.method = original_load
