@@ -1,10 +1,14 @@
 import sys
+from argparse import SUPPRESS, ArgumentParser
+from asyncio import TaskGroup, gather, run
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from importlib import import_module
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec, module_from_spec
+from inspect import signature
 from pathlib import Path
+from traceback import print_exc
 from typing import TYPE_CHECKING, Literal
 from weakref import WeakSet
 
@@ -17,9 +21,6 @@ __all__ = "mcp_server", "run_with_hmr"
 
 
 def _notifier(app):
-    from asyncio import gather
-    from traceback import print_exc
-
     server = app._mcp_server  # noqa: SLF001
     if hasattr(app, "notify_tools_changed"):  # FastMCP 4.2.5+
         publisher = app
@@ -122,8 +123,6 @@ def _load_module(name: str):
 
 @asynccontextmanager
 async def mcp_server(target: str) -> AsyncIterator["FastMCP"]:
-    from asyncio import TaskGroup
-
     from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
 
@@ -163,8 +162,6 @@ async def mcp_server(target: str) -> AsyncIterator["FastMCP"]:
 
 
 async def run_with_hmr(target: str, log_level: str | None = None, transport: Literal["stdio", "http", "sse", "streamable-http"] = "stdio", **kwargs):
-    from inspect import signature
-
     async with mcp_server(target) as mcp:
         if transport == "stdio":
             kwargs["show_banner"] = False
@@ -178,9 +175,6 @@ async def run_with_hmr(target: str, log_level: str | None = None, transport: Lit
 
 
 def cli(argv: list[str] = sys.argv[1:]):
-    from argparse import SUPPRESS, ArgumentParser
-    from asyncio import run
-
     parser = ArgumentParser("mcp-hmr", description="Hot Reloading for MCP Servers • Automatically reload on code changes")
     if sys.version_info >= (3, 14):
         parser.suggest_on_error = True
