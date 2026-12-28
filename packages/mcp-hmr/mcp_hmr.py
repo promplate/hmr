@@ -17,6 +17,16 @@ def _notifier(server, publisher=None):
     """Track handshake clients on this server only. Newer clients opt in with subscriptions/listen."""
     from asyncio import gather
 
+    from mcp.server import NotificationOptions
+
+    # FastMCP 2 and 3 explicitly advertise only tool changes over stdio.
+    initialize = server.create_initialization_options
+
+    def advertise(notification_options=None, *args, **kwargs):  # noqa: ARG001
+        return initialize(NotificationOptions(tools_changed=True, resources_changed=True, prompts_changed=True), *args, **kwargs)
+
+    server.create_initialization_options = advertise
+
     connections = WeakSet()
     if hasattr(server, "add_notification_handler"):  # mcp 2.x
         from mcp.types import NotificationParams
@@ -115,14 +125,6 @@ def _backend(app, options):
         # The 1.x SDK reads transport settings at construction, including DNS rebinding protection.
         base = sdk.FastMCP("proxy", **_supported(sdk.FastMCP, options))
         server = base._mcp_server  # noqa: SLF001
-
-    # Handshake clients only refresh their lists if we advertise the capability.
-    initialize = server.create_initialization_options
-
-    def advertise(notification_options=None, *args, **kwargs):  # noqa: ARG001
-        return initialize(sdk.NotificationOptions(tools_changed=True, resources_changed=True, prompts_changed=True), *args, **kwargs)
-
-    server.create_initialization_options = advertise
 
     def update(app):
         # Keep the managers' indexes (including encoded URIs) together with the registrations.
