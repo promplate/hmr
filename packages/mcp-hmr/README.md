@@ -86,6 +86,7 @@ For more advanced use cases, you can integrate `mcp_hmr` directly into your exis
 Say you want to serve it from a FastAPI app of your own:
 
 ```python
+from fastapi import FastAPI
 from mcp_hmr import mcp_server
 from uvicorn import Config, Server
 

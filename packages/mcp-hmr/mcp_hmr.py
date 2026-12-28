@@ -548,10 +548,8 @@ def cli(argv: list[str] = sys.argv[1:]):
 
         try:
             found = find_spec(module_or_path) is not None
-        except ValueError:  # a name already in `sys.modules` but without a spec
-            found = False
-        except ImportError as e:  # a dotted name raises instead of returning `None` when a parent is missing — but importing it also runs the parents, so only the target's own absence belongs here
-            if e.name is not None and module_or_path != e.name and not module_or_path.startswith(f"{e.name}."):  # `zqx_app.main` missing `zqx` is a missing dependency, not a missing target
+        except ModuleNotFoundError as e:  # a dotted name raises instead of returning `None` when a parent is missing — but importing it also runs the parents, so only the target's own absence belongs here
+            if e.name is None or (module_or_path != e.name and not module_or_path.startswith(f"{e.name}.")):  # `zqx_app.main` missing `zqx` is a missing dependency, not a missing target
                 raise
             found = False
 
