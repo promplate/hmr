@@ -28,7 +28,7 @@ def main(
     if ":" not in slug:
         secho("Invalid slug: ", fg="red", nl=False)
         secho(slug, fg="yellow")
-        exit(1)
+        sys.exit(1)
     module, attr = slug.split(":")
 
     fragment = module.replace(".", "/")
@@ -42,7 +42,7 @@ def main(
         secho("Module", fg="red", nl=False)
         secho(f" {module} ", fg="yellow", nl=False)
         secho("not found.", fg="red")
-        exit(1)
+        sys.exit(1)
 
     file = file.resolve()
 
