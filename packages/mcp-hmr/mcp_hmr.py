@@ -108,8 +108,11 @@ def _backend(app, options):
     from mcp import server as sdk
 
     sdk_server = getattr(sdk, "MCPServer", None)
-    if not isinstance(app, sdk_server or ()) and find_spec("fastmcp") is not None:
-        return _proxy_backend()
+    if sdk_server is None or not isinstance(app, sdk_server):
+        if find_spec("fastmcp") is not None:
+            return _proxy_backend()
+        if not isinstance(app, (sdk_server or sdk.FastMCP, Exception)):
+            raise TypeError(f"Expected an MCP SDK server, got {type(app).__name__}. Install fastmcp to proxy other targets.")
 
     publisher = None
     base: Any
