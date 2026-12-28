@@ -11,125 +11,59 @@ __version__ = "0.0.4"
 __all__ = "mcp_server", "run_with_hmr"
 
 
-active_sessions = WeakSet()
+def _notifier(server, publisher=None):
+    """Track handshake clients on this server only. Newer clients opt in with subscriptions/listen."""
+    from asyncio import gather
 
+    connections = WeakSet()
+    if hasattr(server, "add_notification_handler"):  # mcp 2.x
+        from mcp.types import NotificationParams  # type: ignore
 
-_pending_patches = 0
+        async def initialized(ctx, _params):
+            # On mcp 2.x the session expires after each request, but the connection survives it.
+            connections.add(ctx.session._connection)  # noqa: SLF001
 
-_original_session_init = None  # the real one, captured once: re-reading it per arm would let a second arm capture the first arm's wrapper, and nothing would ever unwind
+        server.add_notification_handler("notifications/initialized", NotificationParams, initialized)
+    else:
+        handle = server._handle_message  # noqa: SLF001
 
+        async def track(message, session, *args, **kwargs):
+            connections.add(session)
+            return await handle(message, session, *args, **kwargs)
 
-def patch_session_init():
-    """Arm a one-shot capture of the next `ServerSession`. Overlapping arms are counted, not nested."""
+        server._handle_message = track  # noqa: SLF001
 
-    global _pending_patches, _original_session_init
-
-    from mcp.server.session import ServerSession
-
-    if _original_session_init is None:
-        _original_session_init = ServerSession.__init__
-
-        def capture_session_init(self: ServerSession, *args, **kwargs):
-            _original_session_init(self, *args, **kwargs)  # type: ignore
-            active_sessions.add(self)
-            disarm()
-
-        ServerSession.__init__ = capture_session_init
-
-    _pending_patches += 1
-
-    disarmed = False
-
-    def disarm():  # idempotent per arm, so a captured session and an exiting transport cannot double-count
-        nonlocal disarmed
-        global _pending_patches, _original_session_init
-        if disarmed:
-            return
-        disarmed = True
-        _pending_patches -= 1
-        if _pending_patches < 1 and _original_session_init is not None:  # the `is not None` is what narrows the type here
-            ServerSession.__init__ = _original_session_init
-            _original_session_init = None
-
-    return disarm
-
-
-def _install_notifier(base_app):
-    """Give a `FastMCP` outer server a working list-changed channel, whichever SDK it sits on.
-
-    On mcp 1.x that means capturing the session, which is per-connection and has the `send_*_list_changed`
-    methods. On mcp 2.x the session is rebuilt per request, so a captured one is dead by the time we would
-    notify — 2.x routes list-changed through a subscription bus instead, and fastmcp leaves that handler unset.
-    """
-
-    try:  # the era, decided by the one symbol that names it — a renamed subscription symbol below must not read as "this is 1.x"
-        from mcp.server import MCPServer  # type: ignore  # noqa: F401
-    except ImportError:  # mcp 1.x
-        server = base_app._mcp_server  # noqa: SLF001
-        original_run = server.run
-
-        async def run_with_patched_session(*args, **kwargs):
-            unpatch = patch_session_init()
-            try:
-                await original_run(*args, **kwargs)
-            finally:
-                unpatch()
-
-        server.run = run_with_patched_session
-
-        return notify_sessions
-
-    from mcp.server.subscriptions import ListenHandler  # type: ignore
-    from mcp.types import SubscriptionsListenRequestParams  # type: ignore
-
-    server = base_app._mcp_server  # noqa: SLF001
-    if "subscriptions/listen" in server._request_handlers:  # noqa: SLF001  # a fastmcp that grows its own listen handler owns the bus; ours would silently replace it
-        raise NotImplementedError("mcp-hmr installs the `subscriptions/listen` handler this fastmcp now provides itself — please report this at https://github.com/promplate/hmr/issues")
-
-    bus = _subscription_bus()
-    server.add_request_handler("subscriptions/listen", SubscriptionsListenRequestParams, ListenHandler(bus))
-
-    return _notify_bus(bus)
-
-
-def _subscription_bus():
-    from mcp.server.subscriptions import InMemorySubscriptionBus  # type: ignore
-
-    return InMemorySubscriptionBus()
-
-
-def _notify_bus(bus):
-    """mcp 2.x publishes list-changed as events — the 2.x counterpart of `notify_sessions`."""
-
-    from mcp.server.subscriptions import PromptsListChanged, ResourcesListChanged, ToolsListChanged  # type: ignore
+    async def send(connection):
+        await connection.send_tool_list_changed()
+        await connection.send_resource_list_changed()
+        await connection.send_prompt_list_changed()
 
     async def notify():
-        for event in (ToolsListChanged(), ResourcesListChanged(), PromptsListChanged()):
-            await bus.publish(event)
+        if publisher is not None:
+            await publisher.notify_tools_changed()
+            await publisher.notify_resources_changed()
+            await publisher.notify_prompts_changed()
+        # A disconnect during a reload shouldn't delay or interrupt another client.
+        await gather(*(send(c) for c in connections), return_exceptions=True)
 
     return notify
 
 
-async def notify_sessions():
-    """1.x speaks list-changed straight over the session — the only channel a 1.x client has."""
+def _fastmcp_notifier(app):
+    server = app._mcp_server  # noqa: SLF001
+    if hasattr(app, "notify_tools_changed"):  # FastMCP >=4.2.5 owns its subscription bus
+        return _notifier(server, app)
+    if not hasattr(server, "add_request_handler"):
+        return _notifier(server)
 
-    from asyncio import TaskGroup
-    from contextlib import suppress
+    # Earlier FastMCP 4 releases ship with mcp 2.x but don't install its listen handler.
+    from mcp.server.mcpserver import Context  # type: ignore
+    from mcp.server.subscriptions import InMemorySubscriptionBus, ListenHandler  # type: ignore
+    from mcp.types import SubscriptionsListenRequestParams  # type: ignore
 
-    from mcp.server.session import ServerSession
-
-    async def notify_one(session: ServerSession):
-        try:
-            await session.send_tool_list_changed()
-            await session.send_resource_list_changed()
-            await session.send_prompt_list_changed()
-        except Exception as e:
-            with suppress(Exception):
-                await session.send_log_message("warning", str(e))  # the raw exception would only fail to serialize later, in the transport's writer task
-
-    async with TaskGroup() as tg:  # one slow client must not delay the others
-        for session in list(active_sessions):
-            tg.create_task(notify_one(session))
+    bus = InMemorySubscriptionBus()
+    server.add_request_handler("subscriptions/listen", SubscriptionsListenRequestParams, ListenHandler(bus))
+    return _notifier(server, Context(subscriptions=bus))
 
 
 def proxy_backend():
@@ -165,7 +99,7 @@ def proxy_backend():
 
     base_app = FastMCP(name="proxy", **no_meta)
 
-    notify = _install_notifier(base_app)
+    notify = _fastmcp_notifier(base_app)
 
     if fastmcp3:  # fastmcp 3 replaced `_mounted_servers` (and the per-manager copies older 2.x kept) with a single `providers` list
 
@@ -257,7 +191,7 @@ def swap_backend_1x():
 
     server.create_initialization_options = advertise_list_changed
 
-    return base_app, _swap_mount(base_app), _install_notifier(base_app)
+    return base_app, _swap_mount(base_app), _notifier(server)
 
 
 def swap_backend():
@@ -269,11 +203,13 @@ def swap_backend():
     """
 
     from mcp.server import MCPServer  # type: ignore
+    from mcp.server.mcpserver import Context  # type: ignore
+    from mcp.server.subscriptions import InMemorySubscriptionBus  # type: ignore
 
-    bus = _subscription_bus()
+    bus = InMemorySubscriptionBus()
     base_app = MCPServer("proxy", subscriptions=bus)
 
-    return base_app, _swap_mount(base_app), _notify_bus(bus)
+    return base_app, _swap_mount(base_app), _notifier(base_app._lowlevel_server, Context(subscriptions=bus))  # noqa: SLF001
 
 
 def pick_backend(app):
