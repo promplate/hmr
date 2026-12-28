@@ -17,7 +17,7 @@ def _notifier(server, publisher=None):
 
     connections = WeakSet()
     if hasattr(server, "add_notification_handler"):  # mcp 2.x
-        from mcp.types import NotificationParams  # type: ignore
+        from mcp.types import NotificationParams
 
         async def initialized(ctx, _params):
             # On mcp 2.x the session expires after each request, but the connection survives it.
@@ -133,104 +133,49 @@ def proxy_backend():
     return base_app, mount, notify
 
 
-def _swap_mount(base_app):
-    """Both SDK eras look tools/resources/prompts up through the same three managers, so one swap serves both.
-
-    Extensions, custom routes, middleware and lifespan stay the outer server's — only the registries move.
-    """
-
+def _sdk_backend():
     from contextlib import contextmanager
 
-    registries = ("_tool_manager", "_tools"), ("_resource_manager", "_resources"), ("_resource_manager", "_templates"), ("_prompt_manager", "_prompts")
+    from mcp import server as sdk
 
-    def read(app):  # the containers themselves, not copies — while mounted, the target's live registries *are* the served ones
-        return [getattr(getattr(app, manager), slot) for manager, slot in registries]
+    publisher = None
+    base: Any
+    if hasattr(sdk, "MCPServer"):
+        from mcp.server.mcpserver import Context  # type: ignore
+        from mcp.server.subscriptions import InMemorySubscriptionBus  # type: ignore
 
-    # mcp 1.x keeps a second index of tool definitions that only refreshes on a *miss*, so a reload that changes an
-    # existing tool's schema would keep validating calls against the old one. 2.x dropped it.
-    tool_cache = getattr(getattr(base_app, "_mcp_server", None), "_tool_cache", None)
+        bus = InMemorySubscriptionBus()
+        base = sdk.MCPServer("proxy", subscriptions=bus)
+        server = base._lowlevel_server  # noqa: SLF001
+        publisher = Context(subscriptions=bus)
+    else:
+        base = sdk.FastMCP("proxy")
+        server = base._mcp_server  # noqa: SLF001
 
-    def install(values):
-        for (manager, slot), value in zip(registries, values, strict=True):
-            setattr(getattr(base_app, manager), slot, value)
-        if tool_cache is not None:
-            tool_cache.clear()
+    # Handshake clients only refresh their lists if we advertise the capability.
+    initialize = server.create_initialization_options
 
-    empty = read(base_app)  # captured before anything is mounted
+    def advertise(notification_options=None, *args, **kwargs):  # noqa: ARG001
+        return initialize(sdk.NotificationOptions(tools_changed=True, resources_changed=True, prompts_changed=True), *args, **kwargs)
+
+    server.create_initialization_options = advertise
 
     @contextmanager
     def mount(app):
-        install(read(app))
-        try:
-            yield
-        finally:  # unmount
-            install(empty)
+        # Keep the managers' indexes (including encoded URIs) together with the registrations.
+        base._tool_manager, base._resource_manager, base._prompt_manager = app._tool_manager, app._resource_manager, app._prompt_manager  # noqa: SLF001
+        getattr(server, "_tool_cache", {}).clear()
+        yield
 
-    return mount
-
-
-def swap_backend_1x():
-    """For mcp 1.x with no fastmcp to proxy with: the registries are plain dicts, so the same swap works.
-
-    The target must be a `mcp.server.fastmcp.FastMCP` too. `list_changed` has to be forced on, because
-    1.x derives capabilities from a `NotificationOptions` that every transport leaves defaulted to off.
-    """
-
-    from mcp.server.fastmcp import FastMCP
-    from mcp.server.lowlevel.server import NotificationOptions
-
-    base_app = FastMCP(name="proxy")
-    server = base_app._mcp_server  # noqa: SLF001
-
-    original_create_initialization_options = server.create_initialization_options
-
-    def advertise_list_changed(notification_options=None, experimental_capabilities=None):  # noqa: ARG001  # every transport reaches the handshake through here, so one patch covers all three
-        # forced rather than defaulted: a caller passing its own options would otherwise advertise `listChanged=False`
-        # while we keep sending the notifications — and a default-constructed `NotificationOptions()` has them all off
-        return original_create_initialization_options(NotificationOptions(prompts_changed=True, resources_changed=True, tools_changed=True), experimental_capabilities)
-
-    server.create_initialization_options = advertise_list_changed
-
-    return base_app, _swap_mount(base_app), _notifier(server)
-
-
-def swap_backend():
-    """For mcp 2.x, which has no mount or proxy: swap the target's registries into a stable outer server.
-
-    Unlike the proxy backend this talks Python, not MCP, so the target must be an `MCPServer` too.
-    Notifications go through the subscription bus, which only reaches clients that opened a
-    `subscriptions/listen` stream — on the 2026-07-28 wire there is no other channel to reach them.
-    """
-
-    from mcp.server import MCPServer  # type: ignore
-    from mcp.server.mcpserver import Context  # type: ignore
-    from mcp.server.subscriptions import InMemorySubscriptionBus  # type: ignore
-
-    bus = InMemorySubscriptionBus()
-    base_app = MCPServer("proxy", subscriptions=bus)
-
-    return base_app, _swap_mount(base_app), _notifier(base_app._lowlevel_server, Context(subscriptions=bus))  # noqa: SLF001
+    return base, mount, _notifier(server, publisher)
 
 
 def pick_backend(app):
-    """`app` is the load error when the very first load failed — then the environment is all we have to go on."""
-    try:
-        from mcp.server import MCPServer  # type: ignore
+    from mcp import server as sdk
 
-        if isinstance(app, MCPServer):  # `MCPServer` has no mount or proxy of its own, so the swap is the only thing that fits it
-            return swap_backend()
-        swap, sdk_server = swap_backend, MCPServer
-    except ImportError:  # mcp 1.x, whose registries live in the same slots 2.x keeps them in
-        from mcp.server.fastmcp import FastMCP
-
-        swap, sdk_server = swap_backend_1x, FastMCP
-
-    try:  # a load error lands here too — the proxy speaks MCP, so it hosts whichever target type turns up once the module is fixed
-        return proxy_backend()
-    except ImportError:  # the swap reads the SDK's own registries, so it cannot stand in for the proxy on anything else
-        if not isinstance(app, sdk_server | Exception):
-            raise ImportError(f"mcp-hmr cannot serve a {type(app).__name__} target without a fastmcp new enough to proxy with. Upgrade `fastmcp`, or use the SDK's own server class.") from None
-        return swap()
+    if isinstance(app, getattr(sdk, "MCPServer", ())) or find_spec("fastmcp") is None:
+        return _sdk_backend()
+    return proxy_backend()
 
 
 def mcp_server(target: str):
