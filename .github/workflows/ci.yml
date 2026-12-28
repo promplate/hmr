@@ -51,6 +51,22 @@ jobs:
       - name: Test vllm-cpu-hmr example
         run: uv run pytest examples/vllm-cpu-hmr/tests
 
+  mcp:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # FastMCP 4.2.5 added native subscriptions/listen support. Exercise both paths.
+        server: ["mcp~=1.24", "mcp~=2.0", "fastmcp~=2.12", "fastmcp~=3.0", "fastmcp==4.2.4", "fastmcp~=4.0"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+          activate-environment: true
+      - run: uv pip install ./packages/mcp-hmr "${{ matrix.server }}"
+      - run: python -m unittest discover -s packages/mcp-hmr/tests -v
+
   publish:
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
@@ -64,7 +80,7 @@ jobs:
           - mcp-hmr
           - vllm-hmr
       fail-fast: false
-    needs: [typos, check]
+    needs: [typos, check, mcp]
     permissions:
       id-token: write
     steps:
