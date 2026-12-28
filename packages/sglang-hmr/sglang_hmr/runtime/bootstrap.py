@@ -57,7 +57,8 @@ def install() -> None:
         event("hmr_installed", includes=include_paths, manifest_paths=list(manifest.reactive_paths))
         _start_watcher()
         atexit.register(_stop_watcher)
-        os.register_at_fork(after_in_child=_after_fork)
+        if register_at_fork := getattr(os, "register_at_fork", None):
+            register_at_fork(after_in_child=_after_fork)
         _INSTALLED = True
 
 
@@ -90,9 +91,12 @@ def _watch() -> None:
     assert _MANIFEST is not None
     source_root = _MANIFEST.source_root
     try:
-        watch_paths = [str(source_root / relative) for relative in sorted(_MANIFEST.reactive_paths)]
+        # Watch the directory so replacing a file on save doesn't detach its inotify watch.
+        watch_paths = {source_root / relative for relative in _MANIFEST.reactive_paths}
         for changes in watch(
-            *watch_paths,
+            *{path.parent for path in watch_paths},
+            recursive=False,
+            watch_filter=lambda _, raw: Path(raw) in watch_paths,
             debounce=int(os.getenv("HMR_SGLANG_DEBOUNCE_MS", "300")),
             step=50,
             stop_event=_WATCH_STOP,
@@ -161,19 +165,17 @@ def sync_pending() -> dict[str, Any]:
         path_map = get_path_module_map()
         by_name = {module.__name__: module for module in path_map.values()}
 
-        # A pre-hook that raises means user code never prepared for this reload, so nothing may
-        # be published. The drained items go back to `_PENDING` so the next watcher pass retries
-        # them, instead of the edit being silently dropped while the state still looks healthy.
-        try:
-            call_pre_reload_hooks()
-        except Exception as exc:
-            error = f"pre-reload hook failed: {type(exc).__name__}: {exc}"
-            _requeue(items)
-            event("rejected", error=error, paths=[record["path"] for _, record in items])
-            return {"installed": True, "published": [], "rejected": [{**record, "error": error} for _, record in items]}
-
         retry: list[tuple[Path, dict[str, Any]]] = []
         try:
+            # Earlier pre-hooks may need cleanup even when a later hook fails.
+            try:
+                call_pre_reload_hooks()
+            except Exception as exc:
+                error = f"pre-reload hook failed: {type(exc).__name__}: {exc}"
+                _requeue(items)
+                event("rejected", error=error, paths=[record["path"] for _, record in items])
+                return {"installed": True, "published": [], "rejected": [{**record, "error": error} for _, record in items]}
+
             with HMR_CONTEXT.batch():
                 for path, record in items:
                     rel = record["path"]
@@ -181,13 +183,13 @@ def sync_pending() -> dict[str, Any]:
                         # Not a retryable condition: the manifest, not the file, is what forbids this.
                         rejected.append({**record, "error": "not in manifest auto_paths"})
                         continue
-                    if path.suffix == ".py":
-                        ok, error = syntax_preflight(path)
-                        if not ok:
-                            # A half-written file: keep it pending so the finished write republishes.
-                            retry.append((path, record))
-                            rejected.append({**record, "error": error, "retryable": True})
-                            continue
+                    # The loader reports SyntaxError via sys.excepthook and returns normally.
+                    # Check both files before changing either module.
+                    ok, error = syntax_preflight(*(_MANIFEST.path_for(relative) for relative in _MANIFEST.reactive_paths))
+                    if not ok:
+                        retry.append((path, record))
+                        rejected.append({**record, "error": error, "retryable": True})
+                        continue
                     resolved = path.resolve()
                     module = path_map.get(resolved)
                     if module is None:
@@ -231,8 +233,9 @@ def sync_pending() -> dict[str, Any]:
 
                     # All forced dependents passed: now reload the provider and then each dependent.
                     load = _load_handle(module)
-                    load.invalidate()
                     try:
+                        # With an active subscriber, invalidate() can execute the module immediately.
+                        load.invalidate()
                         load()
                         dirty_dependents = sorted(candidate.__name__ for candidate in path_map.values() if getattr(_load_handle(candidate), "dirty", False))
                         forced_dependents_reexecuted = []

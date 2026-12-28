@@ -9,7 +9,6 @@ change: it needs new evidence that the target survives in-place replacement.
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 from dataclasses import dataclass
@@ -184,10 +183,11 @@ def write_manifest(manifest: Manifest, path: Path) -> Path:
     return path
 
 
-def syntax_preflight(path: Path) -> tuple[bool, str | None]:
+def syntax_preflight(path: Path, *other_paths: Path) -> tuple[bool, str | None]:
     """Never hand a half-written file to the loader: a SyntaxError there is unrecoverable."""
     try:
-        ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for source in (path, *other_paths):
+            compile(source.read_text(encoding="utf-8"), str(source), "exec", dont_inherit=True)
     except (OSError, SyntaxError, UnicodeError) as exc:
         return False, f"{type(exc).__name__}: {exc}"
     return True, None

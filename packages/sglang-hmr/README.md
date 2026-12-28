@@ -20,9 +20,10 @@ sglang-hmr serve facebook/opt-125m --device cpu --port 31000
 
 That is a normal `sglang serve` — same PID, signals, and exit code, because the wrapper `exec`s the official CLI in place — with HMR enabled. Your SGLang arguments are forwarded verbatim; the wrapper does not reimplement SGLang's parser.
 
-HMR needs a source tree it can watch. An editable/source SGLang checkout is detected automatically. A regular site-packages install cannot be edited in place, so there it is an error that names the fix rather than copying anything on your behalf:
+HMR needs a source tree it can watch. An editable SGLang checkout is detected automatically. If you installed SGLang from a wheel, put the matching checkout's `python/` directory first on `PYTHONPATH` so the server imports the files you edit. `--hmr-source-root` only selects the tree to watch.
 
 ```bash
+export PYTHONPATH="$HOME/src/sglang/python${PYTHONPATH:+:$PYTHONPATH}"
 sglang-hmr serve facebook/opt-125m --hmr-source-root ~/src/sglang
 ```
 
@@ -58,7 +59,7 @@ Each has an environment variable equivalent; CLI options win.
 
 ## Scope
 
-Two files are reloadable, and a manifest must name exactly that set in every one of its fields (`files`, `reactive_paths`, `auto_paths`, `forced_dependents`) — it can neither widen it nor narrow it:
+The manifest must list both files in `files` and `reactive_paths`. Only the provider belongs in `auto_paths`. In `forced_dependents`, its path maps to `["sglang.srt.model_executor.model_runner"]`.
 
 - `python/sglang/srt/model_executor/forward_context.py` — the provider that is actually replaced
 - `python/sglang/srt/model_executor/model_runner.py` — its real direct `from … import` consumer, re-executed so the new function object reaches the live request path

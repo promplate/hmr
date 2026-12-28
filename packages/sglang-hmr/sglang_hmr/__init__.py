@@ -38,8 +38,8 @@ enabled by default for `serve`. Your SGLang arguments are forwarded unchanged.
   sglang-hmr serve facebook/opt-125m --device cpu --port 31000
 
 Source root: an editable/source SGLang checkout is detected automatically. A
-site-packages install cannot be edited in place, so it is an error there; pass
---hmr-source-root explicitly. Nothing is ever copied on your behalf.
+site-packages install requires a source checkout. Put its python/ directory
+on PYTHONPATH and pass the checkout path to --hmr-source-root.
 
 HMR options (each also settable as an environment variable):
   --hmr-source-root PATH   HMR_SGLANG_SOURCE_ROOT   SGLang source tree to watch
@@ -170,6 +170,7 @@ def build_env(options: dict[str, str], base: dict[str, str], *, serve: bool) -> 
             resolved = validate_source_root(resolved)
             if manifest := env.get("HMR_SGLANG_MANIFEST"):
                 load_manifest(Path(manifest), resolved)
+                env["HMR_SGLANG_MANIFEST"] = str(Path(manifest).absolute())
         except ScopeError as exc:
             raise UsageError(str(exc)) from None
     elif not resolved.is_dir():
@@ -177,8 +178,8 @@ def build_env(options: dict[str, str], base: dict[str, str], *, serve: bool) -> 
     env["HMR_SGLANG_SOURCE_ROOT"] = str(resolved)
     env["HMR_SGLANG_ENABLE"] = "1"
     shim = str(SHIM_DIR)
-    existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = shim if not existing else f"{shim}{os.pathsep}{existing}" if shim not in existing.split(os.pathsep) else existing
+    existing = env["PYTHONPATH"].split(os.pathsep) if env.get("PYTHONPATH") else []
+    env["PYTHONPATH"] = os.pathsep.join([shim, *(entry for entry in existing if entry != shim)])
     return env
 
 
