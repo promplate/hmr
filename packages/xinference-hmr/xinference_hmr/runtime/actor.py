@@ -14,6 +14,7 @@ instance are all untouched.
 from __future__ import annotations
 
 import os
+from importlib import import_module
 from typing import Any
 
 from . import telemetry
@@ -54,9 +55,9 @@ def install() -> bool:
     if _PATCHED:
         return False
 
-    from xinference.core.model import ModelActor
+    model_actor = import_module("xinference.core.model").ModelActor
 
-    original = ModelActor.__on_receive__
+    original = model_actor.__on_receive__
 
     async def __on_receive__(self, message):  # noqa: N807 - this *is* the dunder being replaced
         # `message` is `(method_name, call_method, args, kwargs)`; see xoscar's `_BaseActor`.
@@ -76,7 +77,7 @@ def install() -> bool:
         finally:
             telemetry.scope_exit()
 
-    ModelActor.__on_receive__ = __on_receive__
+    model_actor.__on_receive__ = __on_receive__
     _PATCHED = True
     telemetry.event("actor_patched", pid=os.getpid())
     return True
@@ -88,9 +89,9 @@ def install_debug_endpoints() -> None:
     A REST-side report could only ever describe the API process. These two methods answer
     from inside the actor, which is the process this package claims to reload.
     """
-    from xinference.core.model import ModelActor
+    model_actor = import_module("xinference.core.model").ModelActor
 
-    if hasattr(ModelActor, "xinference_hmr_state"):
+    if hasattr(model_actor, "xinference_hmr_state"):
         return
 
     def xinference_hmr_state(self) -> dict[str, Any]:  # noqa: ARG001 - actor methods take `self`
@@ -101,5 +102,5 @@ def install_debug_endpoints() -> None:
     def xinference_hmr_sync(self) -> dict[str, Any]:  # noqa: ARG001
         return sync_pending(force=True)
 
-    ModelActor.xinference_hmr_state = xinference_hmr_state
-    ModelActor.xinference_hmr_sync = xinference_hmr_sync
+    model_actor.xinference_hmr_state = xinference_hmr_state
+    model_actor.xinference_hmr_sync = xinference_hmr_sync
