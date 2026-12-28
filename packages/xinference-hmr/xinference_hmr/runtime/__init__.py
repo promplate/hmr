@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import sys
+from importlib import import_module
 from pathlib import Path
 
 SUBPOOL_MODULE = "xoscar.backends.indigen"
@@ -88,11 +89,10 @@ def verify_live_source_root() -> Path:
     map), and the only symptom is a marker that never appears. So this raises rather than
     warning, and it names both paths.
     """
-    import xinference
-
     from . import telemetry
     from .bootstrap import manifest_source_root
 
+    xinference = import_module("xinference")
     configured = manifest_source_root()
     if configured is None:  # not installed in this process; nothing to verify
         return Path(str(xinference.__file__)).parent.parent

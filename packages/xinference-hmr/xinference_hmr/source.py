@@ -25,6 +25,7 @@ no running process will ever load, and that mistake is invisible until a marker 
 from __future__ import annotations
 
 import json
+from importlib import import_module
 from pathlib import Path
 
 
@@ -43,7 +44,7 @@ def _candidate_root(package_file: Path) -> Path | None:
 def find_source_root_via_import() -> Path | None:
     """If `import xinference` already resolves to a source tree (not site-packages), return its root."""
     try:
-        import xinference
+        xinference = import_module("xinference")
     except (ImportError, OSError, RuntimeError):
         # Importing xinference pulls in pydantic and a good deal else, so a partially installed
         # environment raises from deep inside that chain rather than as a top-level `ImportError`.
