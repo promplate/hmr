@@ -1,5 +1,13 @@
 [project]
 name = "xinference-cpu-hmr-example"
-version = "0.1.0"
+version = "0"
 requires-python = ">=3.12"
-dependencies = ["xinference-hmr"]
+dependencies = [
+    "xinference-hmr",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+xinference-hmr = { workspace = true }

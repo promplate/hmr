@@ -17,6 +17,7 @@ import os
 import sys
 import threading
 import time
+from importlib import import_module
 from pathlib import Path
 
 RECORD_PATH = Path(os.getenv("HMR_XINFERENCE_PROBE_RECORD", "/probe/identity.jsonl"))
@@ -118,14 +119,14 @@ def _model_identity(actor) -> dict:
 
 
 def _install() -> None:
-    from xinference.core.model import ModelActor
+    model_actor = import_module("xinference.core.model").ModelActor
 
-    if getattr(ModelActor, "_hmr_probe_installed", False):
+    if getattr(model_actor, "_hmr_probe_installed", False):
         return
 
-    original_load = ModelActor.load
-    original_generate = ModelActor.generate
-    original_chat = ModelActor.chat
+    original_load = model_actor.load
+    original_generate = model_actor.generate
+    original_chat = model_actor.chat
 
     async def load(self, *args, **kwargs):
         global _LOAD_CALLS
@@ -165,10 +166,10 @@ def _install() -> None:
 
         return wrapper
 
-    ModelActor.load = load
-    ModelActor.generate = _wrap_request(original_generate, "generate")
-    ModelActor.chat = _wrap_request(original_chat, "chat")
-    ModelActor._hmr_probe_installed = True  # noqa: SLF001 - process-local idempotence marker on the patched upstream class
+    model_actor.load = load
+    model_actor.generate = _wrap_request(original_generate, "generate")
+    model_actor.chat = _wrap_request(original_chat, "chat")
+    model_actor._hmr_probe_installed = True  # noqa: SLF001 - process-local idempotence marker on the patched upstream class
     _record("probe_installed", orig_argv=sys.orig_argv)
 
 

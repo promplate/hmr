@@ -1,6 +1,6 @@
 # Official Xinference CPU image, plus this repo's HMR packages. No Xinference source is
 # modified at build time; the smoke edits one file at runtime and restores it byte-for-byte.
-FROM xprobe/xinference:latest-cpu
+FROM xprobe/xinference:v3.4.0-cpu
 
 # Pin the exact pyth-on-line source revision used by the experiment. The extracted
 # path carries the revision into PEP 610 direct_url.json and remains inspectable.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BASE_IMAGE="xprobe/xinference:latest-cpu"
+BASE_IMAGE="xprobe/xinference:v3.4.0-cpu"
 PYTH_REVISION="d410f975367e8a29b17183d108ef09a089e42b63"
 EXPECTED_CORE_SHA256="e89f00a3aaf9ad9451e3fd4e63680d40783a08452f142f494e23f962d0e544eb"
 FAMILY="xinference-cpu-hmr"
@@ -13,6 +13,7 @@ MODE="${XINFERENCE_HMR_MODE:-completion}"
 MODEL_DIR="$(cd -- "$MODEL_DIR" && pwd -P)"
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-${PYTH_REVISION:0:8}-$$-$MODE"
 OUT="${XINFERENCE_HMR_RESULTS:-$REPO/.spike-out/parent-verify-runs/$RUN_ID}"
+[[ "$OUT" == /* ]] || OUT="$PWD/$OUT"
 IMAGE="$FAMILY:$RUN_ID"
 META_NAME="$FAMILY-meta-$RUN_ID"
 SMOKE_NAME="$FAMILY-smoke-$RUN_ID"
@@ -39,13 +40,14 @@ cleanup() {
     cid=""; created=false; removed=false; failed=false
     if [[ -s "$cidfile" ]]; then
       cid="$(<"$cidfile")"; created=true; created_total=$((created_total + 1))
-      remaining="$(docker container ls --all --quiet --filter "id=$cid" 2>>"$RUNNER_LOG" || true)"
-      if [[ -n "$remaining" ]]; then
+      if ! remaining="$(docker container ls --all --quiet --filter "id=$cid" 2>>"$RUNNER_LOG")"; then
+        failed=true
+      elif [[ -n "$remaining" ]]; then
         docker stop --time 60 "$cid" >>"$RUNNER_LOG" 2>&1 || true
         docker rm -f "$cid" >>"$RUNNER_LOG" 2>&1 || true
-        remaining="$(docker container ls --all --quiet --filter "id=$cid" 2>>"$RUNNER_LOG" || true)"
+        remaining="$(docker container ls --all --quiet --filter "id=$cid" 2>>"$RUNNER_LOG")" || failed=true
       fi
-      if [[ -z "$remaining" ]]; then removed=true; removed_total=$((removed_total + 1)); else failed=true; cleanup_failed=true; fi
+      if [[ "$failed" == false && -z "$remaining" ]]; then removed=true; removed_total=$((removed_total + 1)); else failed=true; cleanup_failed=true; fi
     fi
     records+=("$(printf '{\"role\":\"%s\",\"name\":\"%s\",\"container_created\":%s,\"container_id\":\"%s\",\"container_removed\":%s,\"cleanup_failed\":%s}' "$role" "$name" "$created" "$cid" "$removed" "$failed")")
   done
@@ -62,21 +64,23 @@ cleanup() {
     "$RUN_ID" "$MODE" "$STAGE" "$status" "$BASE_IMAGE" "$BASE_IMAGE_ID" "$BASE_IMAGE_DIGEST" "$IMAGE" "$DERIVED_IMAGE_ID" "$image_untagged" "${joined%,}" "$all_created" "$RUN_EXIT" "$all_removed" "$cleanup_failed" >"$OUT/container-receipt.json"
   exit "$status"
 }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
 STAGE="output_dir"
 if [[ -e "$OUT" || -L "$OUT" ]]; then
   printf 'Refusing to overwrite existing evidence: %s\n' "$OUT" >&2
   exit 1
 fi
-mkdir -p "$OUT"
+mkdir -p "$(dirname -- "$OUT")"
+mkdir "$OUT"
+# Only the run that created the directory owns its container IDs and receipt.
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 chmod 777 "$OUT"
 : >"$RUNNER_LOG"
 
 STAGE="residue_guard"
-leftovers="$(docker container ls --all --format '{{.ID}} {{.Names}} {{.Status}}' --filter "name=^/?$FAMILY-" 2>>"$RUNNER_LOG" || true)"
+leftovers="$(docker container ls --all --format '{{.ID}} {{.Names}} {{.Status}}' --filter "name=^/?$FAMILY-" 2>>"$RUNNER_LOG")"
 if [[ -n "$leftovers" ]]; then
   printf 'Refusing to start: containers from an earlier run remain:\n%s\n' "$leftovers" | tee -a "$RUNNER_LOG" >&2
   exit 1

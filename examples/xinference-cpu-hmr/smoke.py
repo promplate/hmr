@@ -9,6 +9,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -38,6 +39,11 @@ def python_source_hashes(root: Path) -> dict[str, str]:
     return {path.relative_to(root).as_posix(): sha256(path) for path in sorted((root / "xinference").rglob("*.py"))}
 
 
+def changed_sources(root: Path, baseline: dict[str, str]) -> list[str]:
+    current = python_source_hashes(root)
+    return sorted(key for key in baseline.keys() | current.keys() if baseline.get(key) != current.get(key))
+
+
 def request_json(base: str, method: str, path: str, body: dict | None = None, timeout: float = 600):
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(base + path, data=data, method=method, headers={"content-type": "application/json"})
@@ -64,10 +70,13 @@ def chat(base: str, content: str = "Hello"):
     return request_json(base, "POST", "/v1/chat/completions", {"model": MODEL_UID, "messages": [{"role": "user", "content": content}], "max_tokens": 5, "temperature": 0})
 
 
-def response_text(payload: dict[str, Any]) -> str | None:
+def response_text(payload: dict[str, Any]) -> str:
     """The generated text, from whichever of the two response shapes this run used."""
     choice = (payload.get("choices") or [{}])[0]
-    return (choice.get("message") or {}).get("content") if "message" in choice else choice.get("text")
+    text = (choice.get("message") or {}).get("content") if "message" in choice else choice.get("text")
+    if not isinstance(text, str) or not text:
+        raise AssertionError(f"no generated text in response: {payload}")
+    return text
 
 
 class ServerProcess(Protocol):
@@ -510,7 +519,7 @@ def run(args: argparse.Namespace) -> None:
             mutated_hash = sha256(target)
             if mutated_hash == original_target_hash:
                 raise AssertionError("target bytes did not change")
-            changed_while_mutated = sorted(key for key, digest in python_source_hashes(source).items() if baseline_hashes.get(key) != digest)
+            changed_while_mutated = changed_sources(source, baseline_hashes)
             if changed_while_mutated != [TARGET]:
                 raise AssertionError(f"expected exactly one changed Python source, got {changed_while_mutated}")
             mutated_text = target.read_text(encoding="utf-8")
@@ -532,14 +541,15 @@ def run(args: argparse.Namespace) -> None:
             post_text = response_text(post_response)
 
             post_records = read_records(record_path)
-            post_request = last_record(post_records, "request", method=probe_method)
-            if post_request is None or post_request is baseline_request:
+            post_request = last_record(post_records[baseline_record_count:], "request", method=probe_method)
+            if post_request is None:
                 raise AssertionError("the probe recorded no request after the edit")
             post_identity = identity(post_request)
             if post_identity != baseline_identity:
                 raise AssertionError(f"actor/model identity changed across the edit: {baseline_identity} != {post_identity}")
-            if len([record for record in post_records if record.get("kind") == "load_exit"]) != 1:
-                raise AssertionError(f"the model was loaded again after the edit: {[r for r in post_records if r.get('kind') == 'load_exit']}")
+            loads = [record["kind"] for record in post_records if record.get("kind") in {"load_enter", "load_exit"}]
+            if loads != ["load_enter", "load_exit"]:
+                raise AssertionError(f"expected one successful model load with no retries: {loads}")
 
             publications = [event for event in hmr_events(post_records, "published") if event.get("path") == TARGET]
             if not publications:
@@ -548,16 +558,22 @@ def run(args: argparse.Namespace) -> None:
             queued = [event for event in hmr_events(post_records, "source_change") if event.get("path") == TARGET and event["t"] <= publication["t"]]
             if not queued:
                 raise AssertionError(f"the target was published with no preceding watcher event: {publication}")
-            boundary_events = [event for event in hmr_events(post_records, "actor_boundary") if (event.get("sync") or {}).get("published")]
+            boundary_events = [
+                event
+                for event in hmr_events([post_request], "actor_boundary")
+                if event.get("method") == probe_method
+                and event.get("pid") == post_identity["pid"]
+                and any(item.get("path") == TARGET and item.get("seen_at") == publication["seen_at"] for item in (event.get("sync") or {}).get("published", []))
+            ]
             if not boundary_events:
-                raise AssertionError("no actor boundary reported a publication: publication did not happen at the actor's request boundary")
+                raise AssertionError(f"the {probe_method} request did not publish {TARGET} in the model actor")
 
             log_after = log_path.read_text(encoding="utf-8", errors="replace")
             expected_marker = f"{MARKER} pid={baseline_identity['pid']}"
             observed = marker_lines(log_after, MARKER)
-            if not any(expected_marker in line for line in observed):
+            if not any(re.search(rf"{re.escape(expected_marker)}\b", line) for line in observed):
                 raise AssertionError(f"marker missing from the sub-pool process that owns the model: expected {expected_marker!r}, saw {observed}")
-            if not post_request.get("co_consts_markers"):
+            if MARKER not in (post_request.get("co_consts_markers") or []):
                 raise AssertionError(f"the actor's live function object does not carry the new marker: {post_request}")
             post_edit_log = log_after[len(before_log) :]
             load_evidence_after_edit = load_lines(post_edit_log)
@@ -619,13 +635,13 @@ def run(args: argparse.Namespace) -> None:
             )
 
         restored_hash = sha256(target)
-        restored_changes = sorted(key for key, digest in python_source_hashes(source).items() if baseline_hashes.get(key) != digest)
+        restored_changes = changed_sources(source, baseline_hashes)
         receipt["restored_sha256"] = restored_hash
         receipt["changed_python_sources_after_restore"] = restored_changes
         receipt["assertions"]["edited_bytes_restored"] = restored_hash == original_target_hash and not restored_changes
-        if not receipt["assertions"]["edited_bytes_restored"]:
-            receipt["status"] = "failed"
-            raise AssertionError((original_target_hash, restored_hash, restored_changes))
+        failed = [name for name, passed in receipt["assertions"].items() if not passed]
+        if failed:
+            raise AssertionError(f"failed smoke assertions: {failed}")
     except BaseException as exc:
         failure = exc
         receipt["status"] = "failed"

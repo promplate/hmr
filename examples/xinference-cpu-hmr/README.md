@@ -1,6 +1,6 @@
 # Xinference CPU HMR example
 
-Real-model CPU smoke for `xinference-hmr` on the official `xprobe/xinference:latest-cpu`
+Real-model CPU smoke for `xinference-hmr` on the official `xprobe/xinference:v3.4.0-cpu`
 image. It launches a tiny Transformers model into a real `ModelActor`, makes a real
 OpenAI-compatible request, inserts one `print` into one Xinference source function, makes
 the next request, and asserts that the new code ran **inside the sub-pool process that owns
@@ -13,8 +13,8 @@ $ XINFERENCE_HMR_MODE=chat bash examples/xinference-cpu-hmr/run.sh   # /v1/chat/
 ```
 
 Both write a receipt, a full log, the actor-process identity records, and the source
-manifest into `$XINFERENCE_HMR_RESULTS` (default
-`examples/xinference-cpu-hmr/xinference-cpu-hmr-results`).
+manifest into `.spike-out/parent-verify-runs/<run-id>` at the repository root.
+Set `XINFERENCE_HMR_RESULTS` to a new directory to override the default for a run.
 
 ## One model, one endpoint per run
 
@@ -30,7 +30,7 @@ single actor.
 
 ## What the smoke actually proves
 
-Each run asserts 23 things. The ones that carry the claim:
+Each run records 24 assertions in the receipt.
 
 - The server was started through the `xinference-hmr` console script, which `exec`'d the
   official `xinference-local` with the `--hmr-*` options stripped (read back from the
@@ -88,7 +88,7 @@ back; the single post-baseline mutation is the `print` in `batch_inference_one_s
 
 ## Requirements
 
-- `xprobe/xinference:latest-cpu` pulled locally.
+- Run `docker pull xprobe/xinference:v3.4.0-cpu` first. The smoke checks the source revision of this release.
 - A local HF model directory in `XINFERENCE_HMR_MODEL_DIR`. Anything tiny and
   Transformers-loadable works; the runs on record used `hf-internal-testing/tiny-random-gpt2`
   (5 layers, 32 hidden, ~450 KB), copied out of the HF cache so the container needs no network.
