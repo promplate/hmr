@@ -5,7 +5,7 @@
 
 [Hot Module Reloading](https://pyth-on-line.promplate.dev/hmr) for MCP servers. Edit tools, resources, templates and prompts without restarting the server or reconnecting your client.
 
-Install `mcp-hmr` in the same environment as your server. It works with the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) 1.x and 2.x and [FastMCP](https://github.com/PrefectHQ/fastmcp) 2.12+, 3.x and 4.x. SDK-only projects can skip `fastmcp`.
+Install `mcp-hmr` in the same environment as your server. It works with the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) 1.x and 2.x and [FastMCP](https://github.com/PrefectHQ/fastmcp) 2.12+, 3.x and 4.x. SDK-only projects can skip `fastmcp`. Compatible servers such as [`mcp_use.MCPServer`](https://github.com/mcp-use/mcp-use/tree/main/libraries/python) also work.
 
 ```sh
 uv add --dev mcp-hmr
@@ -40,7 +40,7 @@ mcp-hmr --help
 | `--host`             | Host to bind to for HTTP/SSE transports                       | `localhost`                   |
 | `--port`             | Port to bind to for HTTP/SSE transports                       | `8000`                        |
 | `--path`             | Route path for the server                                     | `/mcp` (http) or `/sse` (sse) |
-| `--stateless`        | Sets `stateless_http=True` and `json_response=True`           | `False`                       |
+| `--stateless`        | Stateless HTTP with JSON responses where supported           | `False`                       |
 | `--no-cors`          | Disable CORS for HTTP transport                               | `False`                       |
 
 > [!NOTE]
@@ -68,7 +68,7 @@ mcp-hmr main:app -t streamable-http --port 8000
 
 ## Programmatic API
 
-Use `await run_with_hmr("main:app", transport="http")` to run the server directly. To mount it in FastAPI, put the following in a separate file and start it from your project root.
+Use `await mcp_hmr.run_with_hmr("main:app", transport="http")` to run the server directly. To mount it in FastAPI, put the following in a separate file and start it from your project root.
 
 ```python
 import asyncio
