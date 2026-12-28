@@ -20,7 +20,15 @@ SERVER = "from fastmcp import FastMCP as Server" if find_spec("fastmcp") else SD
 def save(path: Path, arg: str, constructor=SERVER):
     path.write_text(f"""{constructor}
 
-app = Server("example")
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+@asynccontextmanager
+async def lifespan(server):
+    Path("started-{arg}").touch()
+    yield {{}}
+
+app = Server("example", lifespan=lifespan)
 
 @app.tool()
 def echo({arg}: str) -> str:
@@ -111,6 +119,8 @@ class TestReload(unittest.IsolatedAsyncioTestCase):
             result = await client.call_tool("echo", {"after": "reloaded"})
             self.assertFalse(result.model_dump(by_alias=True)["isError"], result)
             self.assertIn("reloaded", result.model_dump()["content"][0]["text"])
+            # A direct SDK manager swap also reloads the tool but skips the target's lifespan.
+            self.assertEqual(await asyncio.to_thread(Path(root, "started-after").exists), find_spec("fastmcp") is not None)
             self.assertIn("after", (await client.list_tools()).tools[0].model_dump(by_alias=True)["inputSchema"]["properties"])
             self.assertEqual([str(r.uri) for r in (await client.list_resources()).resources], ["demo://items/after"])
             self.assertEqual([p.name for p in (await client.list_prompts()).prompts], ["prompt_after"])

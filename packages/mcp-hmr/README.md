@@ -40,7 +40,7 @@ mcp-hmr --help
 | `--host`             | Host to bind to for HTTP/SSE transports                       | `localhost`                   |
 | `--port`             | Port to bind to for HTTP/SSE transports                       | `8000`                        |
 | `--path`             | Route path for the server                                     | `/mcp` (http) or `/sse` (sse) |
-| `--stateless`        | Stateless HTTP with JSON responses where supported           | `False`                       |
+| `--stateless`        | Stateless HTTP with JSON responses where supported            | `False`                       |
 | `--no-cors`          | Disable CORS for HTTP transport                               | `False`                       |
 
 > [!NOTE]
