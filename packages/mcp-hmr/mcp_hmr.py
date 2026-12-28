@@ -1,4 +1,5 @@
 import sys
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from importlib import import_module
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec, module_from_spec
@@ -66,22 +67,18 @@ def _fastmcp_notifier(app):
     return _notifier(server, Context(subscriptions=bus))
 
 
-def proxy_backend():
-    from contextlib import contextmanager
-
+def _proxy_backend():
     from fastmcp import FastMCP, server
 
-    if hasattr(server, "create_proxy"):  # FastMCP 3+
+    if create_proxy := getattr(server, "create_proxy", None):  # FastMCP 3+
         from fastmcp.server.providers import AggregateProvider, FastMCPProvider  # type: ignore
 
         slot = AggregateProvider()
         base = FastMCP("proxy", providers=[slot])  # type: ignore
 
-        @contextmanager
-        def mount(app):
+        def update(app):
             # Each proxy owns its metadata cache. Let FastMCP negotiate the protocol for each request.
-            slot.providers[:] = [FastMCPProvider(server.create_proxy(app))]
-            yield
+            slot.providers[:] = [FastMCPProvider(create_proxy(app))]
 
     else:
         from fastmcp.server.proxy import FastMCPProxy, ProxyClient
@@ -89,28 +86,24 @@ def proxy_backend():
         client = ProxyClient(FastMCP("empty"))
         base = FastMCPProxy(name="proxy", client_factory=lambda: client.new(), include_fastmcp_meta=False)
 
-        @contextmanager
-        def mount(app):
+        def update(app):
             nonlocal client
             client = ProxyClient(app)
-            yield
 
-    return base, mount, _fastmcp_notifier(base)
+    return base, update, _fastmcp_notifier(base)
 
 
 def _sdk_backend():
-    from contextlib import contextmanager
-
     from mcp import server as sdk
 
     publisher = None
     base: Any
-    if hasattr(sdk, "MCPServer"):
+    if sdk_server := getattr(sdk, "MCPServer", None):
         from mcp.server.mcpserver import Context  # type: ignore
         from mcp.server.subscriptions import InMemorySubscriptionBus  # type: ignore
 
         bus = InMemorySubscriptionBus()
-        base = sdk.MCPServer("proxy", subscriptions=bus)
+        base = sdk_server("proxy", subscriptions=bus)
         server = base._lowlevel_server  # noqa: SLF001
         publisher = Context(subscriptions=bus)
     else:
@@ -125,139 +118,87 @@ def _sdk_backend():
 
     server.create_initialization_options = advertise
 
-    @contextmanager
-    def mount(app):
+    def update(app):
         # Keep the managers' indexes (including encoded URIs) together with the registrations.
         base._tool_manager, base._resource_manager, base._prompt_manager = app._tool_manager, app._resource_manager, app._prompt_manager  # noqa: SLF001
-        getattr(server, "_tool_cache", {}).clear()
-        yield
 
-    return base, mount, _notifier(server, publisher)
+    return base, update, _notifier(server, publisher)
 
 
-def pick_backend(app):
+def _backend(app):
     from mcp import server as sdk
 
     if isinstance(app, getattr(sdk, "MCPServer", ())) or find_spec("fastmcp") is None:
         return _sdk_backend()
-    return proxy_backend()
+    return _proxy_backend()
 
 
-def mcp_server(target: str):
-    module, attr = target.rsplit(":", 1)
+def _load_module(name: str):
+    from reactivity.hmr.core import _loader
 
-    from asyncio import Event, Lock, TaskGroup
-    from contextlib import asynccontextmanager
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = ModuleSpec(name, _loader, origin=name) if Path(name).is_file() else find_spec(name)
+    if spec is None or spec.loader is not _loader:
+        return import_module(name)
+
+    # import_module would discard the reactive module (and our subscriptions) if the first load failed.
+    sys.modules[name] = module = module_from_spec(spec)
+    return module
+
+
+@asynccontextmanager
+async def mcp_server(target: str):
+    from asyncio import TaskGroup
     from traceback import print_exc
 
-    from reactivity import async_effect, derived
-    from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, _loader
+    from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
 
-    base_app: Any = ...  # base_app / mount / notify are picked from the target itself on first load
-    mount: Any = ...
-    notify: Any = ...
+    name, attr = target.rsplit(":", 1)
 
-    lock = Lock()
+    def load():
+        try:
+            return getattr(module, attr)
+        except Exception as error:
+            # A failed import can abort before the attribute read. Subscribe to it for the next save.
+            with suppress(Exception):
+                getattr(module, attr)
+            return error
 
-    async def notify_quietly():
-        try:  # a notification is best-effort: failing to tell clients about a reload must not take the server down with it
+    async def announce():
+        try:
             await notify()
         except Exception:
             print_exc()
 
-    async def using(app, stop_event: Event, finish_event: Event):
-        async with lock:
-            try:
-                with mount(app):
-                    tg.create_task(notify_quietly())
-                    await stop_event.wait()
-            except Exception:  # an unmountable target (a wrong `attr`, or a backend the blind first-load pick got wrong) must not take the connection down with it
-                print_exc()
-            finally:
-                finish_event.set()
-
-    if Path(module).is_file():  # module:attr
-
-        def load_app():
-            if (mod := sys.modules.get(module)) is None:  # keyed by path, not a fixed name: two `mcp_server` contexts in one process must not share a module
-                sys.modules[module] = mod = module_from_spec(ModuleSpec(module, _loader, origin=module))
-            return getattr(mod, attr)
-
-    else:  # path:attr
-
-        def load_app():
-            if (mod := sys.modules.get(module)) is None:
-                spec = find_spec(module)
-                if spec.loader is not _loader:  # type: ignore  # installed or outside the watched roots: not reloadable anyway, and `module_from_spec` alone would never execute it
-                    return getattr(import_module(module), attr)
-                # not `import_module`: a module whose body raises is purged from `sys.modules`, and the replacement built on retry would carry none of our subscriptions
-                sys.modules[module] = mod = module_from_spec(spec)  # type: ignore
-            return getattr(mod, attr)
-
-    @derived(context=HMR_CONTEXT)
-    def get_app():
-        try:
-            return load_app()
-        except Exception:
-            pass  # a failing load aborts before the attribute itself is ever read, so we'd only be subscribed to the load — retry now that it has settled, to also subscribe to the attribute a fixed module will define
-        try:
-            return load_app()
-        except Exception as e:
-            return e  # a broken load must still yield a *value*: a derived that never held one stays "unset", and its first success would notify nobody
-
-    stop_event: Event | None = None
-    finish_event: Event = ...  # type: ignore
-    tg: TaskGroup = ...  # type: ignore
-
-    @async_effect(context=HMR_CONTEXT, call_immediately=False)
-    async def main():
-        nonlocal stop_event, finish_event, base_app, mount, notify
-
-        if stop_event is not None:
-            stop_event.set()
-            await finish_event.wait()
-
-        app = get_app()
-        if base_app is ...:  # a failed first load still needs a server to hand to the transport, so the client can connect and pick up the fix
-            base_app, mount, notify = pick_backend(app)
+    def refresh():
+        app = current()
         if isinstance(app, Exception):
             raise app
+        update(app)
+        # The 1.x SDK caches tool schemas until the next tools/list, even for a proxy.
+        getattr(getattr(base, "_mcp_server", None), "_tool_cache", {}).clear()
+        tasks.create_task(announce())
 
-        tg.create_task(using(app, stop_event := Event(), finish_event := Event()))
+    async with AsyncExitStack() as stack:
+        reloader = AsyncReloader(".")
+        stack.callback(sys.meta_path.remove, sys.meta_path[0])  # AsyncReloader installs a finder but doesn't remove it.
+        reloader.error_filter.exclude_filenames.add(__file__)
 
-    class Reloader(AsyncReloader):
-        def __init__(self):
-            super().__init__(".")  # this inserts a `ReactiveModuleFinder` at the front of `sys.meta_path`, and 0.7.6.3 offers no way to take it back out
-            self.finder = sys.meta_path[0]
-            self.error_filter.exclude_filenames.add(__file__)
+        call_pre_reload_hooks()
+        module = _load_module(name)
+        current = stack.enter_context(HMR_CONTEXT.derived(load))
+        base, update, notify = _backend(current())
+        tasks = await stack.enter_async_context(TaskGroup())
+        reload_app = stack.enter_context(HMR_CONTEXT.effect(refresh, call_immediately=False))
+        with reloader.error_filter:
+            reload_app()
+        call_post_reload_hooks()
 
-        async def __aenter__(self):
-            call_pre_reload_hooks()
-            try:
-                with self.error_filter:  # a broken module is reported and then waited on, exactly like every later reload
-                    await main()
-            finally:
-                call_post_reload_hooks()
-                tg.create_task(self.start_watching())
-
-        async def __aexit__(self, *_):
-            self.stop_watching()
-            main.dispose()
-            if self.finder in sys.meta_path:  # else every `mcp_server()` in a process leaves one behind
-                sys.meta_path.remove(self.finder)
-            if stop_event:
-                stop_event.set()
-
-    @asynccontextmanager
-    async def _():
-        nonlocal tg
-        async with TaskGroup() as tg, Reloader():
-            if base_app is ...:  # `pick_backend` raised, and the error filter reported it — there is no server to serve, and no edit that would make one
-                raise SystemExit(1)
-            yield base_app
-
-    return _()
+        tasks.create_task(reloader.start_watching())
+        stack.callback(reloader.stop_watching)
+        yield base
 
 
 def _supported(runner, kwargs: dict):
@@ -384,26 +325,17 @@ def cli(argv: list[str] = sys.argv[1:]):
     if (cwd := str(Path.cwd())) not in sys.path:
         sys.path.append(cwd)
 
-    if (file := Path(module_or_path := target[: target.rindex(":")])).is_file():
+    module = target.rsplit(":", 1)[0]
+    if (file := Path(module)).is_file():
         sys.path.insert(0, str(file.parent))
-    else:
-        if "." in module_or_path:  # find_spec may cause implicit imports of parent packages
-            from reactivity.hmr.core import patch_meta_path
 
-            patch_meta_path()
-
-        try:
-            found = find_spec(module_or_path) is not None
-        except ModuleNotFoundError as e:  # a dotted name raises instead of returning `None` when a parent is missing — but importing it also runs the parents, so only the target's own absence belongs here
-            if e.name is None or (module_or_path != e.name and not module_or_path.startswith(f"{e.name}.")):  # `zqx_app.main` missing `zqx` is a missing dependency, not a missing target
-                raise
-            found = False
-
-        if not found:
-            parser.exit(1, f"The target '{module_or_path}' not found. Please provide a valid module name or a file path.")
-
-    try:  # noqa: SIM105
+    try:
         run(run_with_hmr(**kwargs))
+    except ModuleNotFoundError as e:
+        # Importing a dotted target also runs its parents. Surface their missing dependencies verbatim.
+        if e.name is None or (module != e.name and not module.startswith(f"{e.name}.")):
+            raise
+        parser.exit(1, f"The target '{module}' not found. Please provide a valid module name or a file path.")
     except KeyboardInterrupt:
         pass
 
