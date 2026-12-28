@@ -293,11 +293,11 @@ def _try_patch(app):
 def _try_refresh():
     try:
         from fastapi_reloader import send_reload_signal
-
-        send_reload_signal()
     except ImportError:
-        secho(NOTE, fg="red")
-        raise
+        # _try_patch already reported the missing dependency. Uvicorn still needs to shut down.
+        return
+
+    send_reload_signal()
 
 
 if __name__ == "__main__":
