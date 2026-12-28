@@ -67,70 +67,35 @@ def _fastmcp_notifier(app):
 
 
 def proxy_backend():
-    """For mcp 1.x, where nothing can swap a live server's contents: front the target with a FastMCP proxy."""
+    from contextlib import contextmanager
 
-    from contextlib import contextmanager, suppress
-    from inspect import signature
+    from fastmcp import FastMCP, server
 
-    from fastmcp import Client, FastMCP
+    if hasattr(server, "create_proxy"):  # FastMCP 3+
+        from fastmcp.server.providers import AggregateProvider, FastMCPProvider  # type: ignore
 
-    try:  # fastmcp 3 moved the proxy module and split `create_proxy` out of `FastMCP.as_proxy`
-        from fastmcp.server import create_proxy  # type: ignore
-        from fastmcp.server.providers.proxy import ProxyClient  # type: ignore
-
-        fastmcp3 = True
-    except ImportError:
-        from fastmcp.server.proxy import ProxyClient
-
-        fastmcp3 = False
-
-    # fastmcp 3 dropped this kwarg together with the metadata it used to suppress
-    no_meta: dict[str, Any] = {} if fastmcp3 else {"include_fastmcp_meta": False}
-
-    # Handing `create_proxy` the target itself rather than a `ProxyClient` is what makes fastmcp 4 mirror the
-    # front connection's protocol era onto the backend per request. Wrapping it first pins the backend to the
-    # client's own era instead: `ProxyClient` defaults to `"legacy"`, which refuses every modern-envelope call,
-    # and pinning `"auto"` fixes the calls but drops the back-channel a legacy front needs for sampling and
-    # elicitation. Only fastmcp 4 negotiates eras at all; before it, `ProxyClient` is what forwards those.
-    era_negotiated = "mode" in signature(Client.__init__).parameters
-
-    def backend(app):
-        return app if era_negotiated else ProxyClient(app)
-
-    base_app = FastMCP(name="proxy", **no_meta)
-
-    notify = _fastmcp_notifier(base_app)
-
-    if fastmcp3:  # fastmcp 3 replaced `_mounted_servers` (and the per-manager copies older 2.x kept) with a single `providers` list
+        slot = AggregateProvider()
+        base = FastMCP("proxy", providers=[slot])  # type: ignore
 
         @contextmanager
         def mount(app):
-            base_app.mount(create_proxy(backend(app)))  # type: ignore
-            provider = base_app.providers[-1]  # type: ignore
-            try:
-                yield
-            finally:  # unmount
-                base_app.providers.remove(provider)  # type: ignore
+            # Each proxy owns its metadata cache. Let FastMCP negotiate the protocol for each request.
+            slot.providers[:] = [FastMCPProvider(server.create_proxy(app))]
+            yield
 
     else:
+        from fastmcp.server.proxy import FastMCPProxy, ProxyClient
+
+        client = ProxyClient(FastMCP("empty"))
+        base = FastMCPProxy(name="proxy", client_factory=lambda: client.new(), include_fastmcp_meta=False)
 
         @contextmanager
         def mount(app):
-            base_app.mount(proxy := FastMCP.as_proxy(backend(app)), as_proxy=False)
-            try:
-                yield
-            finally:  # unmount
-                for mounted_server in list(base_app._mounted_servers):  # noqa: SLF001
-                    if mounted_server.server is proxy:
-                        base_app._mounted_servers.remove(mounted_server)  # noqa: SLF001
-                        # for older FastMCP versions
-                        with suppress(AttributeError):
-                            base_app._tool_manager._mounted_servers.remove(mounted_server)  # type: ignore  # noqa: SLF001
-                            base_app._resource_manager._mounted_servers.remove(mounted_server)  # type: ignore  # noqa: SLF001
-                            base_app._prompt_manager._mounted_servers.remove(mounted_server)  # type: ignore  # noqa: SLF001
-                        break
+            nonlocal client
+            client = ProxyClient(app)
+            yield
 
-    return base_app, mount, notify
+    return base, mount, _fastmcp_notifier(base)
 
 
 def _sdk_backend():
