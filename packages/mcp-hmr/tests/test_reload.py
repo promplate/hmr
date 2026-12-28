@@ -13,16 +13,12 @@ from mcp import server
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 SDK2 = hasattr(server, "MCPServer")
-if find_spec("fastmcp"):
-    SERVER = "from fastmcp import FastMCP as Server"
-elif SDK2:
-    SERVER = "from mcp.server import MCPServer as Server"
-else:
-    SERVER = "from mcp.server.fastmcp import FastMCP as Server"
+SDK_SERVER = "from mcp.server import MCPServer as Server" if SDK2 else "from mcp.server.fastmcp import FastMCP as Server"
+SERVER = "from fastmcp import FastMCP as Server" if find_spec("fastmcp") else SDK_SERVER
 
 
-def save(path: Path, arg: str):
-    path.write_text(f"""{SERVER}
+def save(path: Path, arg: str, constructor=SERVER):
+    path.write_text(f"""{constructor}
 
 app = Server("example")
 
@@ -71,11 +67,15 @@ class TestReload(unittest.IsolatedAsyncioTestCase):
     async def test_legacy_client(self):
         await self.check_reload("legacy")
 
-    async def check_reload(self, mode):
+    @unittest.skipUnless(find_spec("fastmcp"), "Requires standalone FastMCP")
+    async def test_sdk_through_proxy(self):
+        await self.check_reload("auto", SDK_SERVER)
+
+    async def check_reload(self, mode, constructor=SERVER):
         async with asyncio.timeout(30), AsyncExitStack() as stack:
             root = stack.enter_context(TemporaryDirectory())
             path = Path(root, "example.py")
-            save(path, "before")
+            save(path, "before", constructor)
             target = "./example.py:app" if mode == "legacy" else "example:app"
             transport = stdio_client(StdioServerParameters(command="mcp-hmr", args=[target], cwd=root, env={"FASTMCP_STRICT_INPUT_VALIDATION": "true"}))
             events = asyncio.Queue()
@@ -101,7 +101,7 @@ class TestReload(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all(item and item.listChanged for item in (capabilities.tools, capabilities.resources, capabilities.prompts)), capabilities)
 
             self.assertIn("before", (await client.list_tools()).tools[0].model_dump(by_alias=True)["inputSchema"]["properties"])
-            save(path, "after")
+            save(path, "after", constructor)
             if subscription is not None:
                 self.assertEqual({type(await anext(subscription)).__name__ for _ in range(3)}, {"ToolsListChanged", "ResourcesListChanged", "PromptsListChanged"})
             else:
