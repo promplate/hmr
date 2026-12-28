@@ -126,7 +126,14 @@ def _backend(app, options):
         publisher = Context(subscriptions=bus)
     else:
         # The 1.x SDK reads transport settings at construction, including DNS rebinding protection.
-        base = sdk.FastMCP("proxy", **_supported(sdk.FastMCP, options))
+        from inspect import signature
+
+        settings = _supported(sdk.FastMCP, options)
+        if "settings" in signature(sdk.FastMCP).parameters:  # Older releases take **settings.
+            from mcp.server.fastmcp.server import Settings
+
+            settings.update({k: v for k, v in options.items() if v is not None and k in Settings.model_fields})
+        base = sdk.FastMCP("proxy", **settings)
         server = base._mcp_server  # noqa: SLF001
 
     def update(app):
@@ -141,12 +148,16 @@ def _load_module(name: str):
 
     if name in sys.modules:
         return sys.modules[name]
-    spec = ModuleSpec(name, _loader, origin=name) if Path(name).is_file() else find_spec(name)
-    if spec is None or spec.loader is not _loader:
+    is_file = Path(name).is_file()
+    spec = ModuleSpec(name, _loader, origin=name) if is_file else find_spec(name)
+    if spec is None or spec.loader is not _loader or name in sys.modules:
         return import_module(name)
 
     # import_module would discard the reactive module (and our subscriptions) if the first load failed.
     sys.modules[name] = module = module_from_spec(spec)
+    parent, _, child = name.rpartition(".")
+    if parent and not is_file:
+        setattr(sys.modules[parent], child, module)
     return module
 
 
@@ -155,6 +166,7 @@ async def mcp_server(target: str, **options) -> AsyncIterator[Any]:
     from asyncio import TaskGroup
     from traceback import print_exc
 
+    from reactivity import derived
     from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
 
@@ -191,7 +203,7 @@ async def mcp_server(target: str, **options) -> AsyncIterator[Any]:
 
         call_pre_reload_hooks()
         module = _load_module(name)
-        current = stack.enter_context(HMR_CONTEXT.derived(load))
+        current = stack.enter_context(derived(load, context=HMR_CONTEXT))
         base, update, notify = _backend(current(), options)
         tasks = await stack.enter_async_context(TaskGroup())
         reload_app = stack.enter_context(HMR_CONTEXT.effect(refresh, call_immediately=False))
@@ -234,7 +246,7 @@ async def run_with_hmr(target: str, log_level: str | None = None, transport: Lit
         if transport == "stdio":
             return await mcp.run_stdio_async()
         runner = mcp.run_sse_async if transport == "sse" else mcp.run_streamable_http_async
-        await runner(**_supported(runner, kwargs))
+        return await runner(**_supported(runner, kwargs))
 
 
 def cli(argv: list[str] = sys.argv[1:]):

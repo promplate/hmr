@@ -1,6 +1,7 @@
 """Run against one SDK or FastMCP release at a time, outside the workspace environment."""
 
 import asyncio
+import os
 import subprocess
 import unittest
 from contextlib import AsyncExitStack
@@ -45,7 +46,7 @@ class TestReload(unittest.IsolatedAsyncioTestCase):
             package = Path(root, "pkg")
             package.mkdir()
             (package / "__init__.py").write_text("raise ImportError('broken package')")
-            result = subprocess.run(["mcp-hmr", "pkg.main:app"], cwd=root, capture_output=True, text=True, timeout=15)
+            result = subprocess.run(["mcp-hmr", "pkg.main:app"], cwd=root, env=os.environ | {"PYTHON_COLORS": "0"}, capture_output=True, text=True, timeout=15)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("ImportError: broken package", result.stderr)
 
@@ -62,7 +63,7 @@ class TestReload(unittest.IsolatedAsyncioTestCase):
             path = Path(root, "example.py")
             save(path, "before")
             target = "./example.py:app" if mode == "legacy" else "example:app"
-            transport = stdio_client(StdioServerParameters(command="mcp-hmr", args=[target], cwd=root))
+            transport = stdio_client(StdioServerParameters(command="mcp-hmr", args=[target], cwd=root, env={"FASTMCP_STRICT_INPUT_VALIDATION": "true"}))
             events = asyncio.Queue()
             subscription = None
 
