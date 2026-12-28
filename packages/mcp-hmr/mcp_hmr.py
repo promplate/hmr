@@ -5,27 +5,41 @@ from importlib import import_module
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec, module_from_spec
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Literal
 from weakref import WeakSet
+
+if TYPE_CHECKING:
+    from fastmcp import FastMCP
 
 __version__ = "0.0.4"
 
 __all__ = "mcp_server", "run_with_hmr"
 
 
-def _notifier(server, publisher=None):
-    """Track handshake clients on this server only. Newer clients opt in with subscriptions/listen."""
+def _notifier(app):
     from asyncio import gather
+    from traceback import print_exc
 
-    from mcp.server import NotificationOptions
+    server = app._mcp_server  # noqa: SLF001
+    if hasattr(app, "notify_tools_changed"):  # FastMCP 4.2.5+
+        publisher = app
+    else:
+        # Older stdio runners override FastMCP's defaults to advertise only tool changes.
+        initialize = server.create_initialization_options
 
-    # FastMCP 2 and 3 explicitly advertise only tool changes over stdio.
-    initialize = server.create_initialization_options
+        def advertise(notification_options=None, *args, **kwargs):  # noqa: ARG001
+            return initialize(None, *args, **kwargs)
 
-    def advertise(notification_options=None, *args, **kwargs):  # noqa: ARG001
-        return initialize(NotificationOptions(tools_changed=True, resources_changed=True, prompts_changed=True), *args, **kwargs)
+        server.create_initialization_options = advertise
+        publisher = None
+        if hasattr(server, "add_request_handler"):  # Early FastMCP 4 lacks a listen handler.
+            from mcp.server.mcpserver import Context  # type: ignore
+            from mcp.server.subscriptions import InMemorySubscriptionBus, ListenHandler  # type: ignore
+            from mcp.types import SubscriptionsListenRequestParams  # type: ignore
 
-    server.create_initialization_options = advertise
+            bus = InMemorySubscriptionBus()
+            server.add_request_handler("subscriptions/listen", SubscriptionsListenRequestParams, ListenHandler(bus))
+            publisher = Context(subscriptions=bus)
 
     connections = WeakSet()
     if hasattr(server, "add_notification_handler"):  # mcp 2.x
@@ -52,30 +66,14 @@ def _notifier(server, publisher=None):
 
     async def notify():
         if publisher is not None:
-            await publisher.notify_tools_changed()
-            await publisher.notify_resources_changed()
-            await publisher.notify_prompts_changed()
+            try:
+                await gather(publisher.notify_tools_changed(), publisher.notify_resources_changed(), publisher.notify_prompts_changed())
+            except Exception:
+                print_exc()
         # A disconnect during a reload shouldn't delay or interrupt another client.
         await gather(*(send(c) for c in connections), return_exceptions=True)
 
     return notify
-
-
-def _fastmcp_notifier(app):
-    server = app._mcp_server  # noqa: SLF001
-    if hasattr(app, "notify_tools_changed"):  # FastMCP >=4.2.5 owns its subscription bus
-        return _notifier(server, app)
-    if not hasattr(server, "add_request_handler"):
-        return _notifier(server)
-
-    # Earlier FastMCP 4 releases ship with mcp 2.x but don't install its listen handler.
-    from mcp.server.mcpserver import Context  # type: ignore
-    from mcp.server.subscriptions import InMemorySubscriptionBus, ListenHandler  # type: ignore
-    from mcp.types import SubscriptionsListenRequestParams  # type: ignore
-
-    bus = InMemorySubscriptionBus()
-    server.add_request_handler("subscriptions/listen", SubscriptionsListenRequestParams, ListenHandler(bus))
-    return _notifier(server, Context(subscriptions=bus))
 
 
 def _proxy():
@@ -101,7 +99,7 @@ def _proxy():
             nonlocal client
             client = ProxyClient(app)
 
-    return base, update, _fastmcp_notifier(base)
+    return base, update
 
 
 def _load_module(name: str):
@@ -123,39 +121,28 @@ def _load_module(name: str):
 
 
 @asynccontextmanager
-async def mcp_server(target: str) -> AsyncIterator[Any]:
+async def mcp_server(target: str) -> AsyncIterator["FastMCP"]:
     from asyncio import TaskGroup
-    from traceback import print_exc
 
-    from reactivity import derived
     from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
 
     name, attr = target.rsplit(":", 1)
-
-    def load():
-        try:
-            return getattr(module, attr)
-        except Exception as error:
-            # A failed import can abort before the attribute read. Subscribe to it for the next save.
-            with suppress(Exception):
-                getattr(module, attr)
-            return error
-
-    async def announce():
-        try:
-            await notify()
-        except Exception:
-            print_exc()
+    base, update = _proxy()
+    notify = _notifier(base)
 
     def refresh():
-        app = current()
-        if isinstance(app, Exception):
-            raise app
+        try:
+            app = getattr(module, attr)
+        except Exception:
+            # If the first import failed before the attribute read, subscribe for the next save.
+            with suppress(Exception):
+                getattr(module, attr)
+            raise
         update(app)
         # The 1.x SDK caches tool schemas until the next tools/list, even for a proxy.
-        getattr(getattr(base, "_mcp_server", None), "_tool_cache", {}).clear()
-        tasks.create_task(announce())
+        getattr(base._mcp_server, "_tool_cache", {}).clear()  # noqa: SLF001
+        tasks.create_task(notify())
 
     async with AsyncExitStack() as stack:
         reloader = AsyncReloader(".")
@@ -164,8 +151,6 @@ async def mcp_server(target: str) -> AsyncIterator[Any]:
 
         call_pre_reload_hooks()
         module = _load_module(name)
-        current = stack.enter_context(derived(load, context=HMR_CONTEXT))
-        base, update, notify = _proxy()
         tasks = await stack.enter_async_context(TaskGroup())
         reload_app = stack.enter_context(HMR_CONTEXT.effect(refresh, call_immediately=False))
         with reloader.error_filter:
