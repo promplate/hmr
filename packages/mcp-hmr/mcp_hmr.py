@@ -78,7 +78,7 @@ def _fastmcp_notifier(app):
     return _notifier(server, Context(subscriptions=bus))
 
 
-def _proxy_backend():
+def _proxy():
     from fastmcp import FastMCP, server
 
     if create_proxy := getattr(server, "create_proxy", None):  # FastMCP 3+
@@ -104,50 +104,6 @@ def _proxy_backend():
     return base, update, _fastmcp_notifier(base)
 
 
-def _backend(app, options):
-    # FastMCP supports both SDK server classes. A failed first import must select the same
-    # backend as a clean start, even when we don't know the target's type yet.
-    if find_spec("fastmcp") is not None:
-        return _proxy_backend()
-
-    if options.get("middleware"):
-        raise TypeError("SDK runners cannot apply middleware. Mount mcp_server() in an ASGI app or install fastmcp.")
-
-    from mcp import server as sdk
-
-    sdk_server = getattr(sdk, "MCPServer", None)
-    if not isinstance(app, (sdk_server or sdk.FastMCP, Exception)):
-        raise TypeError(f"Expected an MCP SDK server, got {type(app).__name__}. Install fastmcp to proxy other targets.")
-
-    publisher = None
-    base: Any
-    if sdk_server:
-        from mcp.server.mcpserver import Context  # type: ignore
-        from mcp.server.subscriptions import InMemorySubscriptionBus  # type: ignore
-
-        bus = InMemorySubscriptionBus()
-        base = sdk_server("proxy", subscriptions=bus, log_level=options.get("log_level", "INFO"))
-        server = base._lowlevel_server  # noqa: SLF001
-        publisher = Context(subscriptions=bus)
-    else:
-        # The 1.x SDK reads transport settings at construction, including DNS rebinding protection.
-        from inspect import signature
-
-        settings = _supported(sdk.FastMCP, options)
-        if "settings" in signature(sdk.FastMCP).parameters:  # Older releases take **settings.
-            from mcp.server.fastmcp.server import Settings
-
-            settings.update({k: v for k, v in options.items() if v is not None and k in Settings.model_fields})
-        base = sdk.FastMCP("proxy", **settings)
-        server = base._mcp_server  # noqa: SLF001
-
-    def update(app):
-        # Keep the managers' indexes (including encoded URIs) together with the registrations.
-        base._tool_manager, base._resource_manager, base._prompt_manager = app._tool_manager, app._resource_manager, app._prompt_manager  # noqa: SLF001
-
-    return base, update, _notifier(server, publisher)
-
-
 def _load_module(name: str):
     from reactivity.hmr.core import _loader
 
@@ -166,12 +122,8 @@ def _load_module(name: str):
     return module
 
 
-def mcp_server(target: str):
-    return _serve(target, {})
-
-
 @asynccontextmanager
-async def _serve(target: str, options: dict) -> AsyncIterator[Any]:
+async def mcp_server(target: str) -> AsyncIterator[Any]:
     from asyncio import TaskGroup
     from traceback import print_exc
 
@@ -213,7 +165,7 @@ async def _serve(target: str, options: dict) -> AsyncIterator[Any]:
         call_pre_reload_hooks()
         module = _load_module(name)
         current = stack.enter_context(derived(load, context=HMR_CONTEXT))
-        base, update, notify = _backend(current(), options)
+        base, update, notify = _proxy()
         tasks = await stack.enter_async_context(TaskGroup())
         reload_app = stack.enter_context(HMR_CONTEXT.effect(refresh, call_immediately=False))
         with reloader.error_filter:
@@ -225,35 +177,16 @@ async def _serve(target: str, options: dict) -> AsyncIterator[Any]:
         yield base
 
 
-def _supported(fn, options):
+async def run_with_hmr(target: str, log_level: str | None = None, transport: Literal["stdio", "http", "sse", "streamable-http"] = "stdio", **kwargs):
     from inspect import signature
 
-    params = signature(fn).parameters
-    return {k: v for k, v in options.items() if v is not None and k in params}
-
-
-async def run_with_hmr(target: str, log_level: str | None = None, transport: Literal["stdio", "http", "sse", "streamable-http"] = "stdio", **kwargs):
-    if log_level:
-        kwargs["log_level"] = log_level
-    if transport == "stdio":
-        kwargs["show_banner"] = False
-    elif path := kwargs.get("path"):
-        kwargs["sse_path" if transport == "sse" else "streamable_http_path"] = path
-
-    async with _serve(target, kwargs) as mcp:
-        if hasattr(mcp, "run_async"):
-            # FastMCP forwards kwargs to the transport. Older releases take fewer options.
-            runner = mcp.run_stdio_async if transport == "stdio" else mcp.run_http_async
-            return await mcp.run_async(transport, **_supported(runner, kwargs))
-
-        if log_level:
-            from logging import getLogger
-
-            getLogger().setLevel(log_level)  # the target may already have called basicConfig
+    async with mcp_server(target) as mcp:
         if transport == "stdio":
-            return await mcp.run_stdio_async()
-        runner = mcp.run_sse_async if transport == "sse" else mcp.run_streamable_http_async
-        return await runner(**_supported(runner, kwargs))
+            kwargs["show_banner"] = False
+        # FastMCP 2.12 lacks log_level on stdio and json_response on HTTP.
+        params = signature(mcp.run_stdio_async if transport == "stdio" else mcp.run_http_async).parameters
+        kwargs["log_level"] = log_level
+        return await mcp.run_async(transport, **{k: v for k, v in kwargs.items() if v is not None and k in params})
 
 
 def cli(argv: list[str] = sys.argv[1:]):
@@ -297,7 +230,7 @@ def cli(argv: list[str] = sys.argv[1:]):
     if kwargs.pop("no_cors"):
         if args.transport != "http":
             parser.exit(1, "--no-cors can only be used with the http transport.")
-    elif args.transport == "http" and find_spec("fastmcp") is not None:
+    elif args.transport == "http":
         from starlette.middleware import Middleware, cors
 
         args.middleware = [Middleware(cors.CORSMiddleware, allow_origins="*", allow_methods="*", allow_headers="*", expose_headers="*")]
