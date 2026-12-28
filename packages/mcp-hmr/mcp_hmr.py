@@ -105,14 +105,16 @@ def _proxy_backend():
 
 
 def _backend(app, options):
+    # FastMCP supports both SDK server classes. A failed first import must select the same
+    # backend as a clean start, even when we don't know the target's type yet.
+    if find_spec("fastmcp") is not None:
+        return _proxy_backend()
+
     from mcp import server as sdk
 
     sdk_server = getattr(sdk, "MCPServer", None)
-    if sdk_server is None or not isinstance(app, sdk_server):
-        if find_spec("fastmcp") is not None:
-            return _proxy_backend()
-        if not isinstance(app, (sdk_server or sdk.FastMCP, Exception)):
-            raise TypeError(f"Expected an MCP SDK server, got {type(app).__name__}. Install fastmcp to proxy other targets.")
+    if not isinstance(app, (sdk_server or sdk.FastMCP, Exception)):
+        raise TypeError(f"Expected an MCP SDK server, got {type(app).__name__}. Install fastmcp to proxy other targets.")
 
     publisher = None
     base: Any

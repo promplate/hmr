@@ -97,8 +97,8 @@ Let `mcp_server()` import the target. Keep its context open for the whole server
 
 The outer server owns the transport, server name and instructions. It keeps client connections open while the target changes.
 
-- **FastMCP** proxies requests to the current target. The target's lifespan follows proxy connections, so keep long-lived resources on the outer app.
-- **SDK 2.x `MCPServer`** and **SDK 1.x `FastMCP` without standalone `fastmcp`** share the target's tool, resource and prompt managers. Reloading replaces these managers, including any registrations made directly on them. Target middleware, extensions and lifespan stay outside this path.
+- **With `fastmcp` installed**, FastMCP proxies requests to the current target, including SDK servers. The target's lifespan follows proxy connections, so keep long-lived resources on the outer app.
+- **SDK-only projects** use the SDK's own server and share the target's tool, resource and prompt managers. Reloading replaces these managers, including any registrations made directly on them. Target middleware, extensions and lifespan stay outside this path.
 
 If an edit fails before assigning the server, the previous version keeps serving. An error after assignment can leave a partially registered server until the next save. Related files may reload separately. For SDK tools that can finish during a reload, returning a `dict` avoids validating an old instance against a reloaded Pydantic class.
 
