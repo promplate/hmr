@@ -25,7 +25,7 @@ def main(
     if reload:
         secho("\nWarning: The `--reload` flag is deprecated in favor of `--refresh` to avoid ambiguity.\n", fg="yellow")
         refresh = reload  # For backward compatibility, map reload to refresh
-    if ":" not in slug:
+    if slug.count(":") != 1 or slug.startswith(":") or slug.endswith(":"):
         secho("Invalid slug: ", fg="red", nl=False)
         secho(slug, fg="yellow")
         exit(1)
