@@ -44,7 +44,7 @@ mcp-hmr --help
 | `--no-cors`          | Disable CORS for HTTP transport                               | `False`                       |
 
 > [!NOTE]
-> The FastMCP HTTP runner enables permissive CORS for development. SDK-only HTTP runners do not accept CORS middleware.
+> The FastMCP HTTP runner enables permissive CORS for development. In SDK-only projects, `run_with_hmr()` rejects explicit HTTP middleware. Mount the server in an ASGI app to enforce it there.
 
 ### Examples
 

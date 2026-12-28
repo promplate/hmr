@@ -50,6 +50,20 @@ class TestReload(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("ImportError: broken package", result.stderr)
 
+    @unittest.skipIf(find_spec("fastmcp"), "FastMCP supports HTTP middleware")
+    async def test_sdk_rejects_unsupported_middleware(self):
+        from mcp_hmr import run_with_hmr
+        from starlette.middleware import Middleware
+        from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+        with TemporaryDirectory() as root:
+            path = Path(root, "example.py")
+            save(path, "before")
+            middleware = [Middleware(TrustedHostMiddleware, allowed_hosts=["localhost"])]
+            async with asyncio.timeout(10):
+                with self.assertRaisesRegex(TypeError, "middleware"):
+                    await run_with_hmr(f"{path}:app", transport="http", port=0, middleware=middleware)
+
     async def test_reload(self):
         await self.check_reload("auto")
 

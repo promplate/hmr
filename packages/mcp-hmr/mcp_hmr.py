@@ -110,6 +110,9 @@ def _backend(app, options):
     if find_spec("fastmcp") is not None:
         return _proxy_backend()
 
+    if options.get("middleware"):
+        raise TypeError("SDK runners cannot apply middleware. Mount mcp_server() in an ASGI app or install fastmcp.")
+
     from mcp import server as sdk
 
     sdk_server = getattr(sdk, "MCPServer", None)
@@ -163,8 +166,12 @@ def _load_module(name: str):
     return module
 
 
+def mcp_server(target: str):
+    return _serve(target, {})
+
+
 @asynccontextmanager
-async def mcp_server(target: str, **options) -> AsyncIterator[Any]:
+async def _serve(target: str, options: dict) -> AsyncIterator[Any]:
     from asyncio import TaskGroup
     from traceback import print_exc
 
@@ -233,14 +240,12 @@ async def run_with_hmr(target: str, log_level: str | None = None, transport: Lit
     elif path := kwargs.get("path"):
         kwargs["sse_path" if transport == "sse" else "streamable_http_path"] = path
 
-    async with mcp_server(target, **kwargs) as mcp:
+    async with _serve(target, kwargs) as mcp:
         if hasattr(mcp, "run_async"):
             # FastMCP forwards kwargs to the transport. Older releases take fewer options.
             runner = mcp.run_stdio_async if transport == "stdio" else mcp.run_http_async
             return await mcp.run_async(transport, **_supported(runner, kwargs))
 
-        if kwargs.get("middleware"):
-            print("mcp-hmr: the SDK's HTTP runners don't support CORS middleware", file=sys.stderr)
         if log_level:
             from logging import getLogger
 
@@ -264,7 +269,7 @@ def cli(argv: list[str] = sys.argv[1:]):
     parser.add_argument("--port", type=int, default=None, help="Port to bind to for http/sse transports (default: 8000)")
     parser.add_argument("--path", default=None, help="Route path for the server (default: /mcp for http, /sse for sse)")
     parser.add_argument("--stateless", action="store_true", help="Shortcut for `stateless_http=True` and `json_response=True`")
-    parser.add_argument("--no-cors", action="store_true", help="Disable CORS (the default is to enable CORS for all origins)")
+    parser.add_argument("--no-cors", action="store_true", help="Disable permissive CORS on the FastMCP HTTP runner")
     parser.add_argument("--version", action="version", version=f"mcp-hmr {__version__}", help=SUPPRESS)
 
     if not argv:
@@ -292,7 +297,7 @@ def cli(argv: list[str] = sys.argv[1:]):
     if kwargs.pop("no_cors"):
         if args.transport != "http":
             parser.exit(1, "--no-cors can only be used with the http transport.")
-    elif args.transport == "http":
+    elif args.transport == "http" and find_spec("fastmcp") is not None:
         from starlette.middleware import Middleware, cors
 
         args.middleware = [Middleware(cors.CORSMiddleware, allow_origins="*", allow_methods="*", allow_headers="*", expose_headers="*")]
