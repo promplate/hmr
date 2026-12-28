@@ -141,12 +141,7 @@ Both packages live in this repository and use the published `hmr` dependency:
 
 ```sh
 uv sync --all-packages
-uv run python -m unittest discover -s tests -v
 ```
-
-The same tests run in the existing CI matrix and cover real TCP WebSocket/SSE
-connections, actual source edits, startup rollback, multiple retiring generations,
-drain deadlines, changes during startup and final process shutdown.
 
 ## CLI Arguments
 

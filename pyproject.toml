@@ -9,11 +9,7 @@ dependencies = [
     "mcp-hmr",
     "ruff~=0.15.4",
     "uvicorn-hmr",
-    "vllm-hmr",
 ]
-
-[dependency-groups]
-dev = ["pytest>=9.1.1,<10", "httpx>=0.28,<1", "websockets>=14,<17"]
 
 [tool.uv.workspace]
 members = ["examples/*", "packages/*"]
@@ -23,12 +19,10 @@ asgi-hmr = { workspace = true }
 uvicorn-hmr = { workspace = true }
 fastapi-reloader = { workspace = true }
 mcp-hmr = { workspace = true }
-vllm-hmr = { workspace = true }
 
 [tool.pyright]
 typeCheckingMode = "standard"
 reportUnnecessaryTypeIgnoreComment = "error"
-extraPaths = ["examples/vllm-cpu-hmr/tests"]
 
 [tool.ruff]
 line-length = 200

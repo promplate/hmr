@@ -227,13 +227,7 @@ The shared callable's identity is selected at wrapper startup, but its globals
 are not frozen either. Keep shared setup outside the reload path where possible;
 replacing shared resources requires restarting the wrapper/process.
 
-## Verification
-
-From this repository, `uv sync --all-packages` installs this package and its
-adapter together. Run `uv run python -m unittest discover -s tests -v` for real
-TCP WebSocket/SSE tests, actual watcher/source edits, lifecycle failures and
-drain deadlines. The fixtures explicitly demonstrate old captured values
-coexisting with new module globals and monkey patches.
+## References
 
 - [ASGI lifespan/state](https://asgi.readthedocs.io/en/stable/specs/lifespan.html)
 - [HTTP/WebSocket scopes, flushing and close semantics](https://asgi.readthedocs.io/en/stable/specs/www.html)
