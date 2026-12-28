@@ -104,3 +104,5 @@ If an edit fails before assigning the server, the previous version keeps serving
 ### List Changed Notifications
 
 After a reload, `mcp-hmr` tells clients to refresh tools, resources and prompts. Clients using the initialization handshake receive `list_changed` notifications over their connection. On protocol `2026-07-28`, clients must open a `subscriptions/listen` stream for the lists they cache. FastMCP 4.2.5+ handles this through its own notification API and honors its subscription settings.
+
+If you change a tool's `Mcp-Param-*` header mappings, have your Streamable HTTP client request `tools/list` before calling the tool again. Until then, FastMCP can validate the call against the old schema and return HTTP 400.
