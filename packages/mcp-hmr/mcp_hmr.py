@@ -170,12 +170,16 @@ async def run_with_hmr(target: str, log_level: str | None = None, transport: Lit
             kwargs["show_banner"] = False
         # FastMCP 2.12 lacks log_level on stdio and json_response on HTTP.
         params = signature(mcp.run_stdio_async if transport == "stdio" else mcp.run_http_async).parameters
-        kwargs["log_level"] = log_level
-        return await mcp.run_async(transport, **{k: v for k, v in kwargs.items() if v is not None and k in params})
+        if "log_level" in params:
+            kwargs["log_level"] = log_level
+        if "json_response" not in params:
+            kwargs.pop("json_response", None)
+        await mcp.run_async(transport, **kwargs)
 
 
 def cli(argv: list[str] = sys.argv[1:]):
     from argparse import SUPPRESS, ArgumentParser
+    from asyncio import run
 
     parser = ArgumentParser("mcp-hmr", description="Hot Reloading for MCP Servers • Automatically reload on code changes")
     if sys.version_info >= (3, 14):
@@ -186,54 +190,39 @@ def cli(argv: list[str] = sys.argv[1:]):
     parser.add_argument("--host", default="localhost", help="Host to bind to for http/sse transports (default: localhost)")
     parser.add_argument("--port", type=int, default=None, help="Port to bind to for http/sse transports (default: 8000)")
     parser.add_argument("--path", default=None, help="Route path for the server (default: /mcp for http, /sse for sse)")
-    parser.add_argument("--stateless", action="store_true", help="Shortcut for `stateless_http=True` and `json_response=True`")
+    parser.add_argument("--stateless", action="store_true", help="Use stateless HTTP and JSON responses when supported")
     parser.add_argument("--no-cors", action="store_true", help="Disable permissive CORS on the FastMCP HTTP runner")
     parser.add_argument("--version", action="version", version=f"mcp-hmr {__version__}", help=SUPPRESS)
 
     if not argv:
-        parser.print_help()
-        return
-
+        return parser.print_help()
     args = parser.parse_args(argv)
+    module, _, attr = args.target.rpartition(":")
+    if not module or not attr:
+        parser.exit(1, f"Expected 'module:attr' or 'path:attr', got '{args.target}'.")
 
-    target: str = args.target
+    http = args.transport in ("http", "streamable-http")
+    if not http and (args.stateless or args.no_cors):
+        parser.exit(1, "--stateless and --no-cors require the http transport.")
 
-    if ":" not in target[1:-1]:
-        parser.exit(1, f"The target argument must be in the format 'module:attr' (e.g. 'main:app') or 'path:attr' (e.g. './path/to/main.py:app'). Got: '{target}'")
-
-    kwargs = args.__dict__
-
-    if args.transport == "streamable-http":
-        args.transport = "http"
-
-    if kwargs.pop("stateless"):
-        if args.transport != "http":
-            parser.exit(1, "--stateless can only be used with the http transport.")
-        args.json_response = True
-        args.stateless_http = True
-
-    if kwargs.pop("no_cors"):
-        if args.transport != "http":
-            parser.exit(1, "--no-cors can only be used with the http transport.")
-    elif args.transport == "http":
+    kwargs = {}
+    if args.transport != "stdio":
+        # A small positive timeout avoids spurious cancellation errors on idle shutdown.
+        kwargs.update(host=args.host, port=args.port, path=args.path, uvicorn_config={"timeout_graceful_shutdown": 1e-100})
+    if args.stateless:
+        kwargs.update(stateless_http=True, json_response=True)
+    if http and not args.no_cors:
         from starlette.middleware import Middleware, cors
 
-        args.middleware = [Middleware(cors.CORSMiddleware, allow_origins="*", allow_methods="*", allow_headers="*", expose_headers="*")]
-
-    if args.transport != "stdio":
-        args.uvicorn_config = {"timeout_graceful_shutdown": 1e-100}  # align with upstream behavior but prevent error messages when no clients are connected
-
-    from asyncio import run
+        kwargs["middleware"] = [Middleware(cors.CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"], expose_headers=["*"])]
 
     if (cwd := str(Path.cwd())) not in sys.path:
         sys.path.append(cwd)
-
-    module = target.rsplit(":", 1)[0]
     if (file := Path(module)).is_file():
         sys.path.insert(0, str(file.parent))
 
     try:
-        run(run_with_hmr(**kwargs))
+        run(run_with_hmr(args.target, args.log_level, args.transport, **kwargs))
     except ModuleNotFoundError as e:
         # Importing a dotted target also runs its parents. Surface their missing dependencies verbatim.
         if e.name is None or (module != e.name and not module.startswith(f"{e.name}.")):
