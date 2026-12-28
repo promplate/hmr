@@ -15,8 +15,9 @@ RUN uv pip install --python /opt/.venv/bin/python3 "watchfiles>=0.21,<2"
 COPY packages/sglang-hmr /opt/sglang-hmr-cli
 RUN uv pip install --python /opt/.venv/bin/python3 --no-deps /opt/sglang-hmr-cli
 
-# Copy the example so the container is self-contained.
-COPY examples/sglang-cpu-hmr /opt/sglang-hmr
+# Keep previous runs' receipts and logs out of the image.
+COPY examples/sglang-cpu-hmr/pyproject.toml examples/sglang-cpu-hmr/mutations.py examples/sglang-cpu-hmr/smoke.py /opt/sglang-hmr/
+COPY examples/sglang-cpu-hmr/hmr_sglang_probe /opt/sglang-hmr/hmr_sglang_probe
 RUN uv pip install --python /opt/.venv/bin/python3 --no-deps /opt/sglang-hmr
 
 # pyth-on-line excludes virtualenv/site-packages paths. Keep the official

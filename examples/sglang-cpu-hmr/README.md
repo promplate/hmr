@@ -68,9 +68,10 @@ strips every `--hmr-*` option into `HMR_SGLANG_*`, prepends its own
 `sitecustomize` shim to `PYTHONPATH`, and `exec`s the official SGLang CLI in
 place, so the server keeps the launcher's PID.
 
-The HMR watcher is therefore injected before SGLang imports, in every process
-that inherits the environment. The listener and scheduler processes prove that
-the HMR injection and manifest are active.
+The wrapper injects the watcher before SGLang imports in each process that
+inherits the environment. The smoke checks the listener's command line in
+`/proc` and verifies the active runtime and manifest in the scheduler through
+`/server_info`.
 
 ## Scope and limits
 

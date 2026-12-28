@@ -32,6 +32,11 @@ def python_source_hashes(root: Path) -> dict[str, str]:
     return {path.relative_to(root).as_posix(): sha256(path) for path in sorted((root / "python" / "sglang").rglob("*.py"))}
 
 
+def changed_python_sources(root: Path, baseline: dict[str, str]) -> list[str]:
+    current = python_source_hashes(root)
+    return sorted(path for path in current.keys() | baseline.keys() if current.get(path) != baseline.get(path))
+
+
 def request_json(base: str, method: str, path: str, body: dict | None = None, timeout: float = 300):
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(base + path, data=data, method=method, headers={"content-type": "application/json"})
@@ -285,14 +290,30 @@ def run(args: argparse.Namespace) -> None:
     log_path = results / "cpu-smoke-full.log"
     receipt_path = results / "cpu-smoke-receipt.json"
 
-    target, launcher = preflight(source)
-    original_target_hash = sha256(target)
-    baseline_hashes = python_source_hashes(source)
-    manifest_obj = build_manifest_obj(source)
-    manifest = manifest_obj.as_dict()
-    manifest_path = write_manifest(manifest_obj, results / "cpu-source-manifest.json")
+    receipt: dict[str, Any] = {
+        "schema_version": 1,
+        "status": "failed",
+        "started_at": time.time(),
+        **image_metadata(args),
+        "runtime_source_root": str(source),
+        "receipt_path": str(receipt_path),
+        "assertions": {},
+    }
+    try:
+        target, launcher = preflight(source)
+        original_target_hash = sha256(target)
+        baseline_hashes = python_source_hashes(source)
+        manifest_obj = build_manifest_obj(source)
+        manifest = manifest_obj.as_dict()
+        manifest_path = write_manifest(manifest_obj, results / "cpu-source-manifest.json")
+    except Exception as exc:
+        # A failed preflight must not leave a previous run's passing receipt in place.
+        receipt.update(error=f"{type(exc).__name__}: {exc}", finished_at=time.time())
+        write_receipt(receipt_path, receipt)
+        raise
 
     env = os.environ.copy()
+    env.pop("HMR_SGLANG_RUNTIME", None)  # Exercise the CLI default even if the parent set an override.
     inherited_plugins = env.get("SGLANG_PLUGINS", "").strip()
     probe_plugin = "hmr_sglang_probe"
     if inherited_plugins:
@@ -308,12 +329,8 @@ def run(args: argparse.Namespace) -> None:
     command = [launcher, *hmr_argv, *sglang_argv]
     process: subprocess.Popen | None = None
     failure: BaseException | None = None  # set in `except` so `finally` can tell "clean run" from "already failing"
-    receipt: dict[str, Any] = {
-        "schema_version": 1,
-        "status": "failed",
-        "started_at": time.time(),
-        **image_metadata(args),
-        "runtime_source_root": str(source),
+    receipt = {
+        **receipt,
         "runtime_source_resolution": (
             "The official v0.5.16 wheel lives under site-packages, which pyth-on-line d410f975 excludes by design. The container copies that installed sglang package byte-for-byte to an external runtime source root and imports the copy first; the smoke does not assume that SGLang source is present in this repository."
         ),
@@ -341,8 +358,6 @@ def run(args: argparse.Namespace) -> None:
         "manifest": manifest,
         "manifest_path": str(manifest_path),
         "log_path": str(log_path),
-        "receipt_path": str(receipt_path),
-        "assertions": {},
     }
 
     try:
@@ -357,6 +372,8 @@ def run(args: argparse.Namespace) -> None:
             raise AssertionError((baseline_status, baseline_response))
         baseline_probe = probe(base)
         baseline_identity = identity(baseline_probe)
+        if not baseline_identity["first_parameter_data_ptr"]:
+            raise AssertionError("the scheduler did not report a nonzero model parameter pointer")
         baseline_hmr = baseline_probe["hmr"]
         if not baseline_hmr["installed"]:
             raise AssertionError("the packaged runtime is not installed in the scheduler process")
@@ -383,7 +400,7 @@ def run(args: argparse.Namespace) -> None:
             mutated_hash = sha256(target)
             if mutated_hash == original_target_hash:
                 raise AssertionError("target bytes did not change")
-            changed_while_mutated = sorted(key for key, digest in python_source_hashes(source).items() if baseline_hashes.get(key) != digest)
+            changed_while_mutated = changed_python_sources(source, baseline_hashes)
             if changed_while_mutated != [TARGET]:
                 raise AssertionError(f"expected exactly one changed Python source, got {changed_while_mutated}")
             mutated_text = target.read_text(encoding="utf-8")
@@ -410,7 +427,7 @@ def run(args: argparse.Namespace) -> None:
             log_after = log_path.read_text(encoding="utf-8", errors="replace")
             expected_marker = f"{MARKER} pid={baseline_identity['pid']}"
             observed = marker_lines(log_after, MARKER)
-            if not any(expected_marker in line for line in observed):
+            if not any(line.endswith(expected_marker) for line in observed):
                 raise AssertionError(f"marker missing from the scheduler process that owns the model: expected {expected_marker!r}, saw {observed}")
             post_edit_log = log_after[len(before_log) :]
             load_evidence_after_edit = load_lines(post_edit_log)
@@ -419,7 +436,6 @@ def run(args: argparse.Namespace) -> None:
 
             receipt.update(
                 {
-                    "status": "passed",
                     "baseline": {"http_status": baseline_status, "text": baseline_response.get("text"), "meta_info": baseline_response.get("meta_info")},
                     "post_edit": {"http_status": post_status, "text": post_response.get("text"), "meta_info": post_response.get("meta_info")},
                     "identity_before": baseline_identity,
@@ -457,21 +473,25 @@ def run(args: argparse.Namespace) -> None:
                         "marker_from_the_scheduler_that_owns_the_model": True,
                         "same_listener_and_scheduler_pids": True,
                         "same_model_object_class_and_parameter_pointer": True,
-                        "same_weight_load_time": True,
                         "no_model_reload_log_after_edit": True,
-                        "server_process_not_restarted": process.poll() is None,
                     },
                 }
             )
 
         restored_hash = sha256(target)
-        restored_changes = sorted(key for key, digest in python_source_hashes(source).items() if baseline_hashes.get(key) != digest)
+        restored_changes = changed_python_sources(source, baseline_hashes)
         receipt["restored_sha256"] = restored_hash
         receipt["changed_python_sources_after_restore"] = restored_changes
         receipt["assertions"]["edited_bytes_restored"] = restored_hash == original_target_hash and not restored_changes
         if not receipt["assertions"]["edited_bytes_restored"]:
-            receipt["status"] = "failed"
             raise AssertionError((original_target_hash, restored_hash, restored_changes))
+        # SGLang 0.5.16 logs the elapsed time without storing it on ModelRunner.
+        if baseline_identity["weight_load_time"] is not None:
+            receipt["assertions"]["same_weight_load_time"] = True
+        receipt["assertions"]["server_process_not_restarted"] = process.poll() is None
+        if not receipt["assertions"]["server_process_not_restarted"]:
+            raise AssertionError(f"SGLang exited before teardown with {process.returncode}")
+        receipt["status"] = "passed"
     except BaseException as exc:
         failure = exc
         receipt["status"] = "failed"
@@ -485,8 +505,7 @@ def run(args: argparse.Namespace) -> None:
                 receipt["state_at_failure_error"] = f"{type(probe_error).__name__}: {probe_error}"
         raise
     finally:
-        # Nothing in here may raise before `write_receipt`: this is the only place the receipt
-        # is written, and a lost receipt makes the whole run unreportable once the container is gone.
+        # Nothing in here may raise before `write_receipt`: the container is disposable.
         teardown_error: str | None = None
         try:
             if process is not None and process.poll() is None:

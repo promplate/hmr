@@ -12,8 +12,9 @@ if ! docker image inspect "$BASE_IMAGE" >/dev/null 2>&1; then
   exit 1
 fi
 
-mkdir -p "$RESULTS"
-chmod u+rwx,go-rwx "$RESULTS"
+mkdir -p -m 700 -- "$RESULTS"
+# A bare name in -v selects a Docker volume instead of the host directory.
+RESULTS="$(CDPATH= cd -- "$RESULTS" && pwd -P)"
 
 docker build --build-arg "PYTH_ON_LINE_SHA=$PYTH_ON_LINE_SHA" --tag "$IMAGE" --file examples/sglang-cpu-hmr/Dockerfile .
 IMAGE_ID="$(docker image inspect "$BASE_IMAGE" --format '{{.Id}}')"

@@ -75,6 +75,10 @@ def readback(result, self, *_args, **_kwargs):
 
 def register_hooks() -> None:
     """The `sglang.srt.plugins` entry point. Registration only; SGLang applies the hook."""
+    # SGLang discovers all installed plugins by default, including after `uv sync --all-packages`.
+    if "hmr_sglang_probe" not in {name.strip() for name in os.getenv("SGLANG_PLUGINS", "").split(",")}:
+        return
+
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register("sglang.srt.managers.scheduler.Scheduler.get_internal_state", readback, HookType.AFTER)
