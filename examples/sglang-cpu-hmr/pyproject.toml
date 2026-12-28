@@ -15,8 +15,3 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["hmr_sglang_probe"]
-
-[tool.pytest.ini_options]
-# `smoke` and `mutations` are top-level modules in this directory, not an installed package.
-pythonpath = ["."]
-testpaths = ["tests"]
