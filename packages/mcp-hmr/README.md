@@ -5,7 +5,9 @@
 
 [Hot Module Reloading](https://pyth-on-line.promplate.dev/hmr) for MCP servers. Edit tools, resources, templates and prompts without restarting the server or reconnecting your client.
 
-Install `mcp-hmr` in the same environment as your server. It works with the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) 1.x and 2.x and [FastMCP](https://github.com/PrefectHQ/fastmcp) 2.12+, 3.x and 4.x. SDK-only projects can skip `fastmcp`. Compatible servers such as [`mcp_use.MCPServer`](https://github.com/mcp-use/mcp-use/tree/main/libraries/python) also work.
+Install `mcp-hmr` in the same environment as your server. It pulls in [FastMCP](https://github.com/PrefectHQ/fastmcp) to proxy both FastMCP and [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) servers. Your server can keep its existing imports.
+
+Use FastMCP 2.12+ or 3.x with SDK 1.x and FastMCP 4.x with SDK 2.x. Compatible servers such as [`mcp_use.MCPServer`](https://github.com/mcp-use/mcp-use/tree/main/libraries/python) also work.
 
 ```sh
 uv add --dev mcp-hmr
@@ -41,10 +43,10 @@ mcp-hmr --help
 | `--port`             | Port to bind to for HTTP/SSE transports                       | `8000`                        |
 | `--path`             | Route path for the server                                     | `/mcp` (http) or `/sse` (sse) |
 | `--stateless`        | Stateless HTTP with JSON responses where supported            | `False`                       |
-| `--no-cors`          | Disable CORS for HTTP transport                               | `False`                       |
+| `--no-cors`          | Disable permissive CORS on HTTP                               | `False`                       |
 
 > [!NOTE]
-> The FastMCP HTTP runner enables permissive CORS for development. In SDK-only projects, `run_with_hmr()` rejects explicit HTTP middleware. Mount the server in an ASGI app to enforce it there.
+> The CLI enables permissive CORS for local HTTP development. Pass `--no-cors` to disable it. Programmatic callers can pass `middleware` to `run_with_hmr()`.
 
 ### Examples
 
@@ -80,7 +82,7 @@ from uvicorn import Config, Server
 
 async def main():
     async with mcp_server("main:app") as mcp:
-        mcp_app = mcp.http_app(path="/mcp") if hasattr(mcp, "http_app") else mcp.streamable_http_app()
+        mcp_app = mcp.http_app(path="/mcp")
         # Mounted ASGI apps need the parent to start their session manager.
         app = FastAPI(lifespan=mcp_app.router.lifespan_context)
         app.mount("/", mcp_app)
@@ -95,10 +97,7 @@ Let `mcp_server()` import the target. Keep its context open for the whole server
 
 ### What reloads
 
-The outer server owns the transport, server name and instructions. It keeps client connections open while the target changes.
-
-- **With `fastmcp` installed**, FastMCP proxies requests to the current target, including SDK servers. The target's lifespan follows proxy connections, so keep long-lived resources on the outer app.
-- **SDK-only projects** use the SDK's own server and share the target's tool, resource and prompt managers. Reloading replaces these managers, including any registrations made directly on them. Target middleware, extensions and lifespan stay outside this path.
+The outer FastMCP server owns the transport, name and instructions. Each save switches the proxy to the updated target while clients stay connected. The target's lifespan follows proxy connections, so keep long-lived resources on the outer app.
 
 If an edit fails before assigning the server, the previous version keeps serving. An error after assignment can leave a partially registered server until the next save. Related files may reload separately. For SDK tools that can finish during a reload, returning a `dict` avoids validating an old instance against a reloaded Pydantic class.
 
