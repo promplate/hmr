@@ -45,9 +45,10 @@ async def _injection_http_middleware(request: Request, call_next: Callable[[Requ
 
         yield INJECTION
 
-    headers = {k: v for k, v in res.headers.items() if k.lower() not in {"content-length", "transfer-encoding"}}
-
-    return StreamingResponse(response(), res.status_code, headers, res.media_type)
+    stream = StreamingResponse(response(), res.status_code, media_type=res.media_type)
+    # Keep repeated fields such as Set-Cookie in order while the server reframes the body.
+    stream.raw_headers = [(name, value) for name, value in res.raw_headers if name.lower() not in {b"content-length", b"transfer-encoding"}]
+    return stream
 
 
 T = TypeVar("T", bound=ASGIApp)
