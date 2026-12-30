@@ -378,7 +378,7 @@ class HotReload:
                     async with asyncio.timeout(self.shutdown_timeout):
                         await generation._idle.wait()
                 except TimeoutError:
-                    logger.exception("Generation %s ignored cancellation; retaining resources for %s active scopes", generation.number, generation.active)
+                    logger.exception("Generation %s drain timed out after cancellation. Retaining resources until all scopes finish (%s remaining)", generation.number, generation.active)
                     await generation._idle.wait()
             await lifecycle.finish(self.shutdown_timeout)
         except Exception as error:
