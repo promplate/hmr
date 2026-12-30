@@ -452,13 +452,15 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
         assert _MANIFEST is not None
         path_map = get_path_module_map()
         by_name = {_module_name(module): module for module in path_map.values()}
-        revisions = {path: _revision(path) for path, _ in items}
+        revisions: dict[Path, tuple[int, int, int] | None] = {}
         try:
             # Inside the `try`: a raising pre-hook must still run the post-hooks, and must not
             # swallow the items this call already drained out of `_PENDING`.
             call_pre_reload_hooks()
             with HMR_CONTEXT.batch():
                 for path, record in items:
+                    # A pre-reload hook can rewrite the file on every pass. Preflight already sees that edit.
+                    revisions[path] = _revision(path)
                     rel = record["path"]
                     if rel not in _MANIFEST.auto_paths and not force:
                         rejected.append({**record, "error": "not in manifest auto_paths"})
