@@ -297,8 +297,11 @@ def _watch() -> None:
         event("watcher_failed", error=f"{type(exc).__name__}: {exc}")
 
 
-def _revision(path: Path) -> tuple[int, int, int]:
-    stat = path.stat()
+def _revision(path: Path) -> tuple[int, int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
     return stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns
 
 
@@ -449,6 +452,7 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
         assert _MANIFEST is not None
         path_map = get_path_module_map()
         by_name = {_module_name(module): module for module in path_map.values()}
+        revisions = {path: _revision(path) for path, _ in items}
         try:
             # Inside the `try`: a raising pre-hook must still run the post-hooks, and must not
             # swallow the items this call already drained out of `_PENDING`.
@@ -485,17 +489,8 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
                         if dependent := by_name.get(name):
                             dependents_snapshots.append((dependent, _snapshot_module_state(dependent)))
                     try:
-                        before = _revision(path)
                         load.invalidate()
                         load()
-                        # The loader reads the file independently. A save during that read needs
-                        # another pass even if its contents revert before the watcher debounces.
-                        digest = sha256(path)
-                        with _STATE_LOCK:
-                            if _revision(path) != before:
-                                _PENDING.setdefault(path, record)
-                            elif path not in _PENDING:
-                                _FILE_DIGESTS[rel] = digest
                         dirty_dependents = sorted(_module_name(candidate) for candidate in path_map.values() if getattr(_load_handle(candidate), "dirty", False))
                         forced_dependents_reexecuted = []
                         for name in _MANIFEST.forced_dependents.get(rel, ()):
@@ -541,6 +536,21 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
             # read, which is the half-published namespace rollback prevents, so settle the flag again.
             for module_obj, snapshot_dirty in rolled_back.items():
                 _load_handle(module_obj).dirty = snapshot_dirty
+            # Preflight and reload read independently. A save during either needs another pass,
+            # even if it reverts before the watcher debounces or the candidate was rejected.
+            with _STATE_LOCK:
+                for path, record in items:
+                    if path not in settled or path in _PENDING:
+                        continue
+                    try:
+                        digest = sha256(path)
+                    except ScopeError:
+                        _FILE_DIGESTS.pop(record["path"], None)
+                        continue
+                    if _revision(path) != revisions[path]:
+                        _PENDING[path] = record
+                    else:
+                        _FILE_DIGESTS[record["path"]] = digest
             call_post_reload_hooks()
 
     for item in published:
