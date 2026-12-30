@@ -70,16 +70,22 @@ def chain_to_next_sitecustomize(shim_file: str) -> Path | None:
     if target is None:
         return None
     if target.name == "__init__.py":
-        alias = "_hmr_chained_sitecustomize"
-        spec = spec_from_file_location(alias, target, submodule_search_locations=[str(target.parent)])
+        # The package may import sitecustomize.submodule, including after this shim returns.
+        name = "sitecustomize"
+        spec = spec_from_file_location(name, target, submodule_search_locations=[str(target.parent)])
         if spec is None or spec.loader is None:
             raise ImportError(f"cannot load chained sitecustomize package {target}")
         module = module_from_spec(spec)
-        sys.modules[alias] = module
+        previous = sys.modules.get(name)
+        sys.modules[name] = module
         try:
             spec.loader.exec_module(module)
-        finally:
-            sys.modules.pop(alias, None)
+        except BaseException:
+            if previous is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
+            raise
     else:
         code = compile(target.read_text(encoding="utf-8"), str(target), "exec")
         exec(code, {"__file__": str(target), "__name__": "sitecustomize"})
