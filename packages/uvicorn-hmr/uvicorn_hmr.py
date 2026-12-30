@@ -113,10 +113,9 @@ def main(
                 main_loop_started.clear()
             try:
                 candidate = getattr(import_module(module), attr)
-                if refresh:
-                    if not generations:
-                        # Restart mode can serve the imported app when browser refresh is unavailable.
-                        self.app = candidate
+                if refresh and not generations:
+                    # Restart mode can serve the imported app when browser refresh is unavailable.
+                    self.app = candidate
                     candidate = _try_patch(candidate)
                 if swapping:
                     assert wrapper is not None
@@ -293,7 +292,7 @@ def main(
                 except TimeoutError:
                     logger.error("Cancel %s running task(s), timeout graceful shutdown exceeded", len(self.server_state.tasks))
                     assert wrapper is not None
-                    wrapper.cancel_calls(self.server_state.tasks)
+                    wrapper.cancel_calls(refresh_tasks.get(task, task) for task in self.server_state.tasks)
                     await super()._wait_tasks_to_complete()
 
         return _Server, Config
@@ -315,6 +314,7 @@ def main(
     need_restart = True
     server = None
     wrapper = None
+    refresh_tasks = {}
     finish = Event()
 
     async def main():
@@ -337,6 +337,9 @@ def main(
                     shutdown_timeout=shutdown_timeout,
                     drain_timeout=drain_timeout,
                 )
+            # Refresh subscriptions must outlive retiring generations. Keep lifespan on
+            # HotReload so it sees the app's own state, failures and full shutdown.
+            serving = _with_refresh(wrapper, refresh_tasks) if wrapper is not None and refresh else wrapper
             while need_restart:
                 need_restart = False
                 with reloader.error_filter:
@@ -344,7 +347,7 @@ def main(
                     _Server, Config = lazy_import_from_uvicorn()  # noqa: N806
                     server = _Server(
                         Config(
-                            wrapper or reloader.app,
+                            serving or reloader.app,
                             host,
                             port,
                             env_file=env_file,
@@ -408,6 +411,51 @@ def _try_patch(app):
     except ImportError:
         secho(NOTE, fg="red")
         raise
+
+
+def _with_refresh(app, tasks):
+    from asyncio import current_task
+    from contextvars import ContextVar
+
+    # The HTML middleware runs its ASGI target in a child task. Cancel that
+    # handler once, never its parent while the handler is flushing cleanup.
+    owner = ContextVar("uvicorn_request")
+
+    async def handle(scope, receive, send):
+        parent = owner.get()
+        tasks[parent] = current_task()
+        streaming = False
+
+        async def forward(message):
+            nonlocal streaming
+            await send(message)
+            if message["type"] == "http.response.start":
+                streaming = True
+            elif message["type"] == "http.response.body":
+                streaming = message.get("more_body", False)
+            elif message["type"] == "http.response.pathsend":
+                streaming = False
+
+        try:
+            await app(scope, receive, forward)
+        finally:
+            del tasks[parent]
+            # BaseHTTPMiddleware would otherwise synthesize a final chunk for an interrupted stream.
+            if streaming:
+                parent.cancel()
+
+    http = _try_patch(handle)
+
+    async def dispatch(scope, receive, send):
+        if scope["type"] != "http":
+            return await app(scope, receive, send)
+        token = owner.set(current_task())
+        try:
+            await http(scope, receive, send)
+        finally:
+            owner.reset(token)
+
+    return dispatch
 
 
 def _try_refresh():
