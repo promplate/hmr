@@ -31,6 +31,10 @@ FLAG = " fastapi-reloader-injected "  # to avoid double injection
 async def _injection_http_middleware(request: Request, call_next: Callable[[Request], Awaitable[Response]]):
     res = await call_next(request)
 
+    # BaseHTTPMiddleware can pass through an ASGI header iterator that lookups would exhaust.
+    if not isinstance(res.raw_headers, list):
+        res.raw_headers = list(res.raw_headers)
+
     if request.scope.get(FLAG) or request.method != "GET" or "html" not in (res.headers.get("content-type", "")) or res.headers.get("content-encoding", "identity") != "identity":
         return res
 
