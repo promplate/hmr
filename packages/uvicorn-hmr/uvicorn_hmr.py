@@ -416,7 +416,6 @@ def _try_patch(app):
 
 def _refresh_target(app):
     from copy import copy
-    from types import MethodType
 
     try:
         from fastapi_reloader.patcher import FLAG, INJECTION
@@ -450,14 +449,22 @@ def _refresh_target(app):
 
     if not isinstance(app, Starlette):
         return inject(app)
-    # Install inside compression, leaving the imported app and previous generations untouched.
+    # Install inside compression, with a separate middleware stack for each generation.
     target = copy(app)
     target.user_middleware = [*app.user_middleware, Middleware(inject)]
     target.middleware_stack = None
-    # Instrumentation can install bound middleware builders on the instance.
-    for name, method in vars(target).items():
-        if isinstance(method, MethodType) and method.__self__ is app:
-            setattr(target, name, MethodType(method.__func__, target))
+    if "build_middleware_stack" in vars(app):
+        # Instrumentation can capture the original bound builder in a closure.
+        # Give that synchronous call the generation's middleware only while it runs.
+        def build_stack():
+            original = app.user_middleware
+            app.user_middleware = target.user_middleware
+            try:
+                return app.build_middleware_stack()
+            finally:
+                app.user_middleware = original
+
+        target.build_middleware_stack = build_stack
     return target
 
 
