@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import os
 import shutil
@@ -16,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from mutations import MARKER, MutationSet, marker_lines, print_statement
 from sglang_hmr import DEFAULT_RUNTIME
@@ -82,17 +81,7 @@ def probe(base: str) -> dict[str, Any]:
     return probes[0]
 
 
-class ServerProcess(Protocol):
-    """The only part of `Popen` the launch/teardown helpers touch, so tests can supply a real double."""
-
-    pid: int
-    returncode: int | None
-
-    def poll(self) -> int | None: ...
-    def wait(self, timeout: float | None = None) -> int: ...
-
-
-def wait_ready(base: str, process: ServerProcess, timeout: float) -> None:
+def wait_ready(base: str, process: subprocess.Popen, timeout: float) -> None:
     deadline = time.monotonic() + timeout
     last: object = None
     while time.monotonic() < deadline:
@@ -250,33 +239,24 @@ def image_metadata(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def teardown(process: ServerProcess, term_timeout: float = 60, kill_timeout: float = 30) -> str | None:
-    """Kill the whole group, tolerating the race where it exits between `poll` and the signal.
-
-    The launcher exec'd into `sglang`, which spawns its own children, so the group has to go
-    or a scheduler survives the container. `ProcessLookupError` means the group is already
-    gone, which is the outcome we wanted.
-
-    Never raises: teardown runs in `run`'s `finally`, where an exception would both lose the
-    receipt and replace the real smoke failure with a cleanup error. The problem is reported
-    as a returned string instead, which the caller records in the receipt.
-    """
+def teardown(process: subprocess.Popen, term_timeout: float = 60, kill_timeout: float = 30) -> str | None:
+    # The launcher may exit before its workers. Reap it while checking the entire session's process group.
     try:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return None
-        try:
-            process.wait(timeout=term_timeout)
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError):  # the group may have exited between the wait and the kill
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait(timeout=kill_timeout)
-    except subprocess.TimeoutExpired as exc:
-        return f"the process group survived SIGKILL: {type(exc).__name__}: {exc}"
-    except Exception as exc:
+        for sig, timeout in ((signal.SIGTERM, term_timeout), (signal.SIGKILL, kill_timeout)):
+            os.killpg(process.pid, sig)
+            deadline = time.monotonic() + timeout
+            while True:
+                process.poll()
+                os.killpg(process.pid, 0)
+                if (remaining := deadline - time.monotonic()) <= 0:
+                    break
+                time.sleep(min(0.1, remaining))
+    except ProcessLookupError:
+        process.poll()
+        return None
+    except OSError as exc:
         return f"{type(exc).__name__}: {exc}"
-    return None
+    return "the process group survived SIGKILL"
 
 
 def write_receipt(path: Path, receipt: dict[str, Any]) -> Path:
@@ -508,13 +488,13 @@ def run(args: argparse.Namespace) -> None:
         # Nothing in here may raise before `write_receipt`: the container is disposable.
         teardown_error: str | None = None
         try:
-            if process is not None and process.poll() is None:
+            if process is not None:
                 teardown_error = teardown(process)
-        except Exception as exc:  # `poll` itself can fail; the receipt matters more than this detail
+        except Exception as exc:
             teardown_error = f"{type(exc).__name__}: {exc}"
         try:
             receipt["server_exit_code_after_teardown"] = None if process is None else process.returncode
-            receipt["server_stopped"] = process is None or process.poll() is not None
+            receipt["server_stopped"] = teardown_error is None and (process is None or process.poll() is not None)
             receipt["source_restored"] = sha256(target) == original_target_hash
         except Exception as exc:
             receipt["teardown_state_error"] = f"{type(exc).__name__}: {exc}"
