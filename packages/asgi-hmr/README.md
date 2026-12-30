@@ -197,8 +197,8 @@ neutral_wrapper = HotReload(first_app, lifespan_context=Context())
 
 The wrapper snapshots the supplied context and copies it for each lifespan
 and drain task. Request handlers keep the context supplied by the server.
-When a drain closes a WebSocket, send middleware runs in a copy of that
-connection task's context. Context copies preserve references to mutable
+When a drain closes a WebSocket, send middleware runs in the connection
+task after the handler exits. Context copies preserve references to mutable
 values. Changes to shared objects and process-wide state remain visible
 across tasks.
 

@@ -448,7 +448,8 @@ def _with_refresh(app, tasks):
 
     async def dispatch(scope, receive, send):
         if scope["type"] != "http":
-            return await app(scope, receive, send)
+            await app(scope, receive, send)
+            return
         token = owner.set(current_task())
         try:
             await http(scope, receive, send)

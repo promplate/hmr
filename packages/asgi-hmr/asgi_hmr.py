@@ -84,8 +84,9 @@ class _Lifespan:
 
     async def send(self, message: Message):
         message_type = message["type"]
-        if message_type == "lifespan.startup.failed":
+        if message_type == "lifespan.startup.failed" and not self.stopping:
             # Starlette reports the failure inside its except block and then re-raises it.
+            # After we cancel startup, that exception can be a failure to release resources.
             self.startup_cause = sys.exception()
         if message_type in {f"lifespan.{self.phase}.complete", f"lifespan.{self.phase}.failed"}:
             await self.outgoing.put(message)
@@ -211,6 +212,7 @@ class _Call:
                     if not self.closed:
                         await self.send_raw({"type": "websocket.close", "code": 1012})
             except (TimeoutError, OSError, RuntimeError):
+                # The peer may have disconnected or the close handshake may have timed out.
                 pass
             except Exception:
                 logger.exception("Failed to close an expired WebSocket")
