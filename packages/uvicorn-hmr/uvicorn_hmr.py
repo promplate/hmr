@@ -293,13 +293,7 @@ def main(
                 except TimeoutError:
                     logger.error("Cancel %s running task(s), timeout graceful shutdown exceeded", len(self.server_state.tasks))
                     assert wrapper is not None
-                    wrapper.expire_http_calls()
-                    # A retired generation may already be cancelling a scope.
-                    # Deliver cancellation once, preserving its awaited finally
-                    # cleanup before normal lifespan.shutdown releases resources.
-                    for task in tuple(self.server_state.tasks):
-                        if not task.done() and not task.cancelling():
-                            task.cancel(msg="Task cancelled, timeout graceful shutdown exceeded")
+                    wrapper.cancel_calls(self.server_state.tasks)
                     await super()._wait_tasks_to_complete()
 
         return _Server, Config

@@ -61,12 +61,10 @@ does not stop a healthy current generation.
 Existing calls can still fail if the application has already closed resources
 underneath them; the wrapper cannot restore those resources.
 
-At the drain deadline, the wrapper attempts to close accepted WebSockets with
-code **1012** and cancels remaining calls. A stalled send or disconnected peer
-can prevent delivery of the close frame. If a data send stalls before the
-forced close can start, the cancelled handler can still send its own close
-frame. If cancellation interrupts a close inside send middleware, the wrapper
-rejects a retry.
+At the drain deadline, the wrapper cancels remaining handlers. A WebSocket
+handler can send its own close during cancellation cleanup. If it exits without
+a successful close, the wrapper attempts a **1012** close before returning to the
+server. A stalled transport or disconnected peer can prevent delivery.
 A close before acceptance follows ASGI's HTTP 403 rejection semantics. The
 wrapper serializes sends and forwards response bodies without buffering. If
 cancellation interrupts an SSE response, Uvicorn closes the connection. For a
@@ -92,8 +90,9 @@ adapter awaits this cleanup before leaving its loop, including failed startup.
 
 Server adapters can call synchronous `wrapper.stop_accepting()` before waiting
 for connections, preventing new scopes and in-flight reload commits. At the
-drain deadline, call `wrapper.expire_http_calls()` before cancelling requests
-so their handlers cannot send a final body on an interrupted stream. The normal
+drain deadline, pass the outstanding request tasks to `wrapper.cancel_calls(tasks)`.
+It rejects late response bodies and coordinates cancellation with any pending
+generation drain so that cleanup can finish uninterrupted. The normal
 ASGI shutdown message then performs ordered cleanup. `await wrapper.shutdown()`
 provides the same idempotent cleanup when a server returns without delivering
 that message; repeated calls share one shutdown task.
@@ -168,8 +167,9 @@ async def shared_lifespan(scope, receive, send):
 ```
 
 Each generation receives a shallow copy of shared state; each request receives
-a shallow copy of its generation's state. Top-level dictionary changes are
-local, while objects inside it remain shared by reference. Use distinct keys
+a shallow copy of its generation's state with request-local additions, overrides
+and deletions from outer middleware preserved. Top-level changes stay local,
+while objects inside the dictionary remain shared by reference. Use distinct keys
 for shared and generation resources. Keep cleanup references in lifespan-local
 variables so module-global rebinding cannot redirect cleanup to a newer pool.
 

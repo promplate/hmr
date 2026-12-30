@@ -11,8 +11,9 @@ ignores cancellation keeps its generation's resources alive until it returns.
 # ruff: noqa: ASYNC109, SLF001
 
 import asyncio
+import sys
 from collections import deque
-from collections.abc import Awaitable, Callable, Coroutine, MutableMapping
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, MutableMapping
 from contextlib import suppress
 from contextvars import Context as TaskContext
 from contextvars import copy_context
@@ -58,6 +59,7 @@ class _Lifespan:
         self.context = context
         self.on_failure = on_failure
         self.error: BaseException | None = None
+        self.startup_cause: BaseException | None = None
 
     def done(self, task: asyncio.Task):
         if not task.cancelled():
@@ -82,6 +84,9 @@ class _Lifespan:
 
     async def send(self, message: Message):
         message_type = message["type"]
+        if message_type == "lifespan.startup.failed":
+            # Starlette reports the failure inside its except block and then re-raises it.
+            self.startup_cause = sys.exception()
         if message_type in {f"lifespan.{self.phase}.complete", f"lifespan.{self.phase}.failed"}:
             await self.outgoing.put(message)
             return
@@ -183,30 +188,32 @@ class _Call:
 
     async def send(self, message: Message):
         async with self.send_lock:
-            # A stalled write can keep expire() from sending a close before it cancels the handler.
             closing_websocket = self.kind == "websocket" and message["type"] == "websocket.close"
-            if self.closed or (self.expired and (self.finished or not closing_websocket)):
+            if self.finished or self.closed or (self.expired and not closing_websocket):
                 raise OSError("ASGI generation has expired")
+            await self.send_raw(message)
             if closing_websocket:
                 self.closed = True
-            await self.send_raw(message)
 
-    async def expire(self, timeout: float):
-        if self.finished:
-            return
-        self.expired = True
-        try:
-            if self.kind == "websocket":
+    def expire(self):
+        # The server and generation share this flag. Task.cancelling() also counts
+        # unrelated cancellations and can be reset by a handler doing cleanup.
+        if not self.finished and not self.expired:
+            self.expired = True
+            self.task.cancel()
+
+    async def finish(self, timeout: float):
+        self.finished = True
+        if self.expired and self.kind == "websocket" and not self.closed:
+            # Cancelling first releases a stalled send and lets the handler send its own close.
+            try:
                 async with asyncio.timeout(timeout), self.send_lock:
                     if not self.closed:
-                        self.closed = True
                         await self.send_raw({"type": "websocket.close", "code": 1012})
-        except (TimeoutError, OSError, RuntimeError):
-            # The peer may already be gone, or a send may be backpressured.
-            pass
-        finally:
-            if not self.finished and not self.task.cancelling():
-                self.task.cancel()
+            except (TimeoutError, OSError, RuntimeError):
+                pass
+            except Exception:
+                logger.exception("Failed to close an expired WebSocket")
 
 
 @dataclass(eq=False)
@@ -356,22 +363,15 @@ class HotReload:
                 # app's shutdown protocol or release shared resources underneath it.
                 await asyncio.wait((lifecycle.task,))
                 cleanup_error = None if lifecycle.task.cancelled() else lifecycle.task.exception()
-                if cleanup_error is not None and cleanup_error is not startup_error:
+                if cleanup_error is not None and cleanup_error is not startup_error and cleanup_error is not lifecycle.startup_cause:
                     raise cleanup_error
                 return
             try:
                 async with asyncio.timeout(self.drain_timeout):
                     await generation._idle.wait()
             except TimeoutError:
-                # A forced close runs the socket's send middleware, which may read request-local ContextVars.
-                expirations = []
                 for call in tuple(generation._calls):
-                    task = _create_task(call.expire(self.shutdown_timeout), name=f"hmr expire {call.kind}", context=call.task.get_context())
-                    expirations.append(task)
-                results = await asyncio.gather(*expirations, return_exceptions=True)
-                for result in results:
-                    if isinstance(result, BaseException):
-                        logger.error("Failed to close a connection in generation %s", generation.number, exc_info=result)
+                    call.expire()
                 try:
                     async with asyncio.timeout(self.shutdown_timeout):
                         await generation._idle.wait()
@@ -394,12 +394,16 @@ class HotReload:
         """Close scope/reload admission before a server starts its request wait."""
         self._closing = True
 
-    def expire_http_calls(self):
-        """Reject further HTTP sends when the server's drain deadline expires."""
+    def cancel_calls(self, tasks: Iterable[asyncio.Task]):
+        """Cancel server requests once, including any already draining on reload."""
+        remaining = set(tasks)
         for generation in self.retired + ((self.current,) if self.current is not None else ()):
             for call in generation._calls:
-                if call.kind == "http":
-                    call.expired = True
+                if call.task in remaining:
+                    call.expire()
+                    remaining.discard(call.task)
+        for task in remaining:
+            task.cancel(msg="Task cancelled, timeout graceful shutdown exceeded")
 
     def _start_shutdown(self):
         self.stop_accepting()
@@ -436,7 +440,7 @@ class HotReload:
             else:
                 await asyncio.wait((self._shared.task,))
                 cleanup_error = None if self._shared.task.cancelled() else self._shared.task.exception()
-                if cleanup_error is not None and cleanup_error is not self._shared_startup_error:
+                if cleanup_error is not None and cleanup_error is not self._shared_startup_error and cleanup_error is not self._shared.startup_cause:
                     self._cleanup_errors.append(f"Shared lifespan: {cleanup_error}"[:1024])
                     logger.error("Shared lifespan startup cleanup failed", exc_info=cleanup_error)
                 self._shared_startup_error = None
@@ -493,6 +497,7 @@ class HotReload:
             message = await receive()
             if message["type"] != "lifespan.shutdown":
                 raise LifespanError("Expected lifespan.shutdown")
+            self._initialized = False
             await self.shutdown()
         except Exception as error:
             with suppress(Exception):
@@ -511,7 +516,7 @@ class HotReload:
         if scope["type"] not in {"http", "websocket"}:
             raise ValueError(f"Unsupported ASGI scope: {scope['type']}")
         generation = self.current
-        if not self._initialized or self._shutdown_task is not None:
+        if not self._initialized:
             raise RuntimeError("HotReload is not serving requests")
         failure = self._shared.failure() if self._shared is not None else None
         if generation is not None:
@@ -530,6 +535,18 @@ class HotReload:
             return
         task = asyncio.current_task()
         assert task is not None
+        # Servers shallow-copy lifespan state. Apply only request-local changes over the
+        # generation so an inherited value cannot mask a newer one from startup.
+        state = generation.state.copy()
+        if "state" in scope:
+            inherited = self._scope.get("state", {})
+            incoming = scope["state"]
+            for key in inherited.keys() - incoming.keys():
+                state.pop(key, None)
+            for key, value in incoming.items():
+                if key not in inherited or inherited[key] is not value:
+                    state[key] = value
+
         call = _Call(task, scope["type"], send)
         # No await between selection and registration: a swap cannot miss a scope.
         generation._calls.add(call)
@@ -542,9 +559,11 @@ class HotReload:
             return message
 
         try:
-            await generation.app({**scope, "state": generation.state.copy()}, receive_message, call.send)
+            await generation.app({**scope, "state": state}, receive_message, call.send)
         finally:
-            call.finished = True
-            generation._calls.discard(call)
-            if not generation.active:
-                generation._idle.set()
+            try:
+                await call.finish(self.shutdown_timeout)
+            finally:
+                generation._calls.discard(call)
+                if not generation.active:
+                    generation._idle.set()
