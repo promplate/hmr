@@ -120,8 +120,11 @@ graceful request wait, rounded up to whole seconds. At shutdown, the adapter
 closes reload admission before waiting for connections and requests cancellation
 only once per unfinished task, allowing its cleanup to finish before lifespan
 shutdown. Cancellation must be cooperative; this is not a hard process-exit
-deadline. `--refresh` still explicitly asks browser clients to refresh after a
-successful swap.
+deadline.
+
+With `--generations --refresh`, browser subscriptions survive a swap and receive
+a signal after successful startup. FastAPI and Starlette inject the script
+before compression. This combination requires `fastapi-reloader>=1.3.4`.
 
 If a generation's lifespan exits unexpectedly, new requests are rejected until
 a healthy candidate replaces it. A shared lifespan failure requires restarting

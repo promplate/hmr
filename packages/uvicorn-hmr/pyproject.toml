@@ -33,7 +33,7 @@ build-backend = "pdm.backend"
 
 [project.optional-dependencies]
 all = [
-    "fastapi-reloader~=1.0",
+    "fastapi-reloader>=1.3.4,<2",
 ]
 
 [tool.uv.sources]

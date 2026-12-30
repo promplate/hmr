@@ -113,7 +113,9 @@ def main(
                 main_loop_started.clear()
             try:
                 candidate = getattr(import_module(module), attr)
-                if refresh and not generations:
+                if refresh and generations:
+                    candidate = _refresh_target(candidate)
+                elif refresh:
                     # Restart mode can serve the imported app when browser refresh is unavailable.
                     self.app = candidate
                     candidate = _try_patch(candidate)
@@ -412,45 +414,55 @@ def _try_patch(app):
         raise
 
 
-def _with_refresh(app):
-    from asyncio import current_task
-    from contextvars import ContextVar
+def _refresh_target(app):
+    from copy import copy
 
-    # The HTML middleware runs its ASGI target in a child task.
-    owner = ContextVar("uvicorn_request")
+    try:
+        from fastapi_reloader.patcher import FLAG, INJECTION
+        from starlette.applications import Starlette
+        from starlette.datastructures import MutableHeaders
+        from starlette.middleware import Middleware
+    except ImportError:
+        secho(NOTE, fg="red")
+        raise
 
-    async def handle(scope, receive, send):
-        parent = owner.get()
-        streaming = False
+    # BaseHTTPMiddleware would run the handler in another task and complete interrupted streams.
+    def inject(app):
+        async def handle(scope, receive, send):
+            injecting = False
 
-        async def forward(message):
-            nonlocal streaming
-            await send(message)
-            if message["type"] == "http.response.start":
-                streaming = True
-            elif message["type"] == "http.response.body":
-                streaming = message.get("more_body", False)
-            elif message["type"] == "http.response.pathsend":
-                streaming = False
+            async def forward(message):
+                nonlocal injecting
+                if message["type"] == "http.response.start" and scope["method"] == "GET" and not scope.get(FLAG) and message["status"] not in {204, 205, 206, 304}:
+                    headers = MutableHeaders(scope=message)
+                    if "html" in headers.get("content-type", "") and headers.get("content-encoding", "identity") == "identity":
+                        injecting = scope[FLAG] = True
+                        del headers["content-length"], headers["transfer-encoding"]
+                elif injecting and message["type"] == "http.response.body" and not message.get("more_body"):
+                    message = {**message, "body": bytes(message.get("body", b"")) + INJECTION}
+                await send(message)
 
-        try:
             await app(scope, receive, forward)
-        finally:
-            # BaseHTTPMiddleware would otherwise synthesize a final chunk for an interrupted stream.
-            if streaming:
-                parent.cancel()
 
-    http = _try_patch(handle)
+        return handle
+
+    if not isinstance(app, Starlette):
+        return inject(app)
+    # Install inside compression, leaving the imported app and previous generations untouched.
+    target = copy(app)
+    target.user_middleware = [*app.user_middleware, Middleware(inject)]
+    target.middleware_stack = None
+    return target
+
+
+def _with_refresh(app):
+    from fastapi_reloader import reloader_route_middleware
+
+    http = reloader_route_middleware(app)
 
     async def dispatch(scope, receive, send):
-        if scope["type"] != "http":
-            await app(scope, receive, send)
-            return
-        token = owner.set(current_task())
-        try:
-            await http(scope, receive, send)
-        finally:
-            owner.reset(token)
+        target = http if scope["type"] == "http" else app
+        await target(scope, receive, send)
 
     return dispatch
 
