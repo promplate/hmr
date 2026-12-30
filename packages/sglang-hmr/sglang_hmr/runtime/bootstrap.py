@@ -142,6 +142,27 @@ def _load_handle(module):
     return descriptor.__get__(module, ReactiveModule)
 
 
+def _reload_module(module, load):
+    # The loader rereads the file after preflight and returns normally on SyntaxError.
+    # HMR 0.7 runs disposal hooks only after compiling that second read successfully.
+    compiled = False
+
+    def mark_compiled():
+        nonlocal compiled
+        compiled = True
+
+    hooks = object.__getattribute__(module, "_ReactiveModule__hooks")
+    hooks.append(mark_compiled)
+    try:
+        load.invalidate()
+        load()
+        if not compiled:
+            raise RuntimeError(f"HMR could not compile {module.__file__} after preflight")
+    finally:
+        if not compiled:
+            hooks.remove(mark_compiled)
+
+
 def _reload_modules(modules, path_map):
     """Reload the provider and its from-import consumers as one batch of name bindings."""
     from reactivity.hmr.core import HMR_CONTEXT
@@ -159,9 +180,8 @@ def _reload_modules(modules, path_map):
     batch = HMR_CONTEXT.batch()
     with batch:
         try:
-            for load in loads:
-                load.invalidate()
-                load()
+            for module, load in zip(modules, loads, strict=True):
+                _reload_module(module, load)
             # These consumers already read the new bindings. A second invalidation would let an
             # attribute read execute a later consumer-only edit outside the manifest's auto_paths.
             batch.callbacks.difference_update(loads)
