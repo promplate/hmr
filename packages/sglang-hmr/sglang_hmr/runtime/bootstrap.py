@@ -152,7 +152,9 @@ def _reload_modules(modules, path_map):
         # Functions keep their original globals dict. The proxy also tracks which names exist.
         attrs = object.__getattribute__(module, "__dict__")
         proxy = attrs["_ReactiveModule__namespace_proxy"]
-        snapshots.append((module.__dict__.copy(), set(proxy), attrs["__doc__"], attrs["_ReactiveModule__flags"], load.dirty, set(load.dependencies)))
+        # HMR 0.7.0 doesn't store compiler flags on the module.
+        metadata = {key: attrs[key] for key in ("__doc__", "_ReactiveModule__flags") if key in attrs}
+        snapshots.append((module.__dict__.copy(), set(proxy), metadata, load.dirty, set(load.dependencies)))
 
     batch = HMR_CONTEXT.batch()
     with batch:
@@ -160,14 +162,19 @@ def _reload_modules(modules, path_map):
             for load in loads:
                 load.invalidate()
                 load()
+            # These consumers already read the new bindings. A second invalidation would let an
+            # attribute read execute a later consumer-only edit outside the manifest's auto_paths.
+            batch.callbacks.difference_update(loads)
+            # Flush here so a subscriber exception still rolls back both modules.
+            batch.flush()
         except BaseException:
             for module, load, snapshot in zip(modules, loads, snapshots, strict=True):
-                namespace, names, doc, flags, load.dirty, dependencies = snapshot
+                namespace, names, metadata, load.dirty, dependencies = snapshot
                 for key in module.__dict__.keys() - namespace.keys():
                     del module.__dict__[key]
                 module.__dict__.update(namespace)
                 attrs = object.__getattribute__(module, "__dict__")
-                attrs["__doc__"], attrs["_ReactiveModule__flags"] = doc, flags
+                attrs.update(metadata)
                 for key, signal in attrs["_ReactiveModule__namespace_proxy"]._keys.items():  # noqa: SLF001
                     signal.set(key in names)
                 load.dispose()
@@ -176,9 +183,6 @@ def _reload_modules(modules, path_map):
                     load.dependencies.add(dependency)
             batch.callbacks.clear()
             raise
-        # These consumers already read the new bindings. A second invalidation would let an
-        # attribute read execute a later consumer-only edit outside the manifest's auto_paths.
-        batch.callbacks.difference_update(loads)
     return sorted(candidate.__name__ for candidate in path_map.values() if _load_handle(candidate).dirty)
 
 

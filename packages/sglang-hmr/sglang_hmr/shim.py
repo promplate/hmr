@@ -58,7 +58,7 @@ def next_sitecustomize(shim_file: str, path: list[str] | None = None) -> Path | 
         candidate = Path(entry).resolve()
         if candidate == shim_dir:
             continue
-        for target in (candidate / "sitecustomize.py", candidate / "sitecustomize" / "__init__.py"):
+        for target in (candidate / "sitecustomize" / "__init__.py", candidate / "sitecustomize.py"):
             if target.is_file():
                 return target
     return None
@@ -87,6 +87,6 @@ def chain_to_next_sitecustomize(shim_file: str) -> Path | None:
                 sys.modules[name] = previous
             raise
     else:
-        code = compile(target.read_text(encoding="utf-8"), str(target), "exec")
+        code = compile(target.read_bytes(), str(target), "exec", dont_inherit=True)
         exec(code, {"__file__": str(target), "__name__": "sitecustomize"})
     return target
