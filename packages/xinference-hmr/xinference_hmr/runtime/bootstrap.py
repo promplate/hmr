@@ -289,10 +289,7 @@ def _watch() -> None:
                     if _FILE_DIGESTS.get(rel) == digest:
                         continue
                     _FILE_DIGESTS[rel] = digest
-                    # Carry the digest this record describes: the boundary settles the rescan
-                    # baseline from it instead of re-reading the file, so an edit landing after
-                    # publication keeps its own queued record and baseline.
-                    _PENDING[path] = {"path": rel, "seen_at": now, "sha256": digest}
+                    _PENDING[path] = {"path": rel, "seen_at": now}
                     event("source_change", path=rel)
     except Exception as exc:
         with _STATE_LOCK:
@@ -482,8 +479,12 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
                     for name in _MANIFEST.forced_dependents.get(rel, ()):
                         if dependent := by_name.get(name):
                             dependents_snapshots.append((dependent, _snapshot_module_state(dependent)))
-                    load.invalidate()
                     try:
+                        # Account for the file at load time. A newer watcher record owns its own baseline.
+                        with _STATE_LOCK:
+                            if path not in _PENDING:
+                                _FILE_DIGESTS[rel] = sha256(path)
+                        load.invalidate()
                         load()
                         dirty_dependents = sorted(_module_name(candidate) for candidate in path_map.values() if getattr(_load_handle(candidate), "dirty", False))
                         forced_dependents_reexecuted = []
@@ -532,28 +533,6 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
                 _load_handle(module_obj).dirty = snapshot_dirty
             call_post_reload_hooks()
 
-    # Decided items are accounted for, so the rescan baseline must move to what is on disk now.
-    # Published items: the watcher queued them with a digest, reuse that instead of re-reading
-    # — an edit landing after this publication queued its own record with the new digest, and
-    # must not be overwritten by stale re-hashing done outside the lock.
-    # Rejected items: update baseline so an unchanged file is not re-attempted at every boundary.
-    # Read + write inside the same lock acquisition to avoid read-then-write races with watcher.
-    assert _MANIFEST is not None  # still holds; the prior assert survived exception paths
-    with _STATE_LOCK:
-        for item in published:
-            relative = item.get("path")
-            digest = item.get("sha256")
-            if isinstance(relative, str) and isinstance(digest, str):
-                _FILE_DIGESTS[relative] = digest
-        for item in rejected:
-            relative = item.get("path")
-            if not isinstance(relative, str) or relative not in _MANIFEST.reactive_paths:
-                continue
-            try:
-                digest = sha256(_MANIFEST.path_for(relative))
-            except ScopeError:
-                continue
-            _FILE_DIGESTS[relative] = digest
     for item in published:
         event("published", **item)
     for item in rejected:
