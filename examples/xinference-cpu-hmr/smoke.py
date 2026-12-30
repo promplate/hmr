@@ -334,11 +334,17 @@ def teardown(process: subprocess.Popen, term_timeout: float = 120, kill_timeout:
     # The launcher may exit before its workers. Reap it while checking the entire session's process group.
     try:
         for sig, timeout in ((signal.SIGTERM, term_timeout), (signal.SIGKILL, kill_timeout)):
-            os.killpg(process.pid, sig)
             deadline = time.monotonic() + timeout
+            sent = False
             while True:
                 process.poll()
-                os.killpg(process.pid, 0)
+                try:
+                    os.killpg(process.pid, 0 if sent else sig)
+                    sent = True
+                except PermissionError:
+                    # A group with only zombies can briefly return EPERM before it disappears.
+                    if time.monotonic() >= deadline:
+                        raise
                 if (remaining := deadline - time.monotonic()) <= 0:
                     break
                 time.sleep(min(0.1, remaining))
