@@ -105,7 +105,7 @@ printf 'xinference=%s commit=%s head=%s hmr=%s\n' "$XINF_VERSION" "$XINF_COMMIT"
 
 STAGE="smoke"
 smoke() {
-  flock -w 1800 /tmp/hmr-engine-cpu.lock docker run --rm --name "$SMOKE_NAME" --cidfile "$OUT/smoke.cid" --shm-size=2g \
+  exec flock --no-fork -w 1800 /tmp/hmr-engine-cpu.lock docker run --rm --init --name "$SMOKE_NAME" --cidfile "$OUT/smoke.cid" --shm-size=2g \
     -e XINFERENCE_AUTH_ADVANCED=false \
     -e XINFERENCE_ENABLE_VIRTUAL_ENV=0 \
     -e HF_HUB_OFFLINE=1 \
@@ -131,7 +131,8 @@ smoke() {
     --pyth-revision "$PYTH_REVISION" \
     --expected-core-sha256 "$EXPECTED_CORE_SHA256"
 }
-smoke 2>&1 | tee "$OUT/smoke-console.log" | tee -a "$RUNNER_LOG" &
+# Keep $! on the lock waiter and then the Docker client, so cancellation cannot leave a queued launch.
+smoke > >(tee "$OUT/smoke-console.log" | tee -a "$RUNNER_LOG") 2>&1 &
 RUN_PID=$!
 set +e
 wait "$RUN_PID"
