@@ -416,6 +416,7 @@ def _try_patch(app):
 
 def _refresh_target(app):
     from copy import copy
+    from types import MethodType
 
     try:
         from fastapi_reloader.patcher import FLAG, INJECTION
@@ -434,7 +435,8 @@ def _refresh_target(app):
             async def forward(message):
                 nonlocal injecting
                 if message["type"] == "http.response.start" and scope["method"] == "GET" and not scope.get(FLAG) and message["status"] not in {204, 205, 206, 304}:
-                    headers = MutableHeaders(scope=message)
+                    message = {**message, "headers": list(message.get("headers", ()))}
+                    headers = MutableHeaders(raw=message["headers"])
                     if "html" in headers.get("content-type", "") and headers.get("content-encoding", "identity") == "identity":
                         injecting = scope[FLAG] = True
                         del headers["content-length"], headers["transfer-encoding"]
@@ -452,6 +454,10 @@ def _refresh_target(app):
     target = copy(app)
     target.user_middleware = [*app.user_middleware, Middleware(inject)]
     target.middleware_stack = None
+    # Instrumentation can install bound middleware builders on the instance.
+    for name, method in vars(target).items():
+        if isinstance(method, MethodType) and method.__self__ is app:
+            setattr(target, name, MethodType(method.__func__, target))
     return target
 
 
