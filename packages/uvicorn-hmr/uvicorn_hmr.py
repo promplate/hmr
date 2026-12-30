@@ -1,12 +1,16 @@
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from threading import Lock
 from time import time
 from typing import TYPE_CHECKING, Annotated, override
 
 from typer import Argument, Option, Typer, secho
 
 app = Typer(help="Hot Module Replacement for Uvicorn", add_completion=False, pretty_exceptions_enable=False, rich_markup_mode="markdown")
+
+_load_lock = Lock()
+_loaders: dict[Callable, Callable] = {}
 
 
 @app.command(no_args_is_help=True)
@@ -218,8 +222,8 @@ def main(
 
     __load = ReactiveModule.__load if TYPE_CHECKING else ReactiveModule._ReactiveModule__load  # noqa: SLF001
 
-    @wraps(original_load := __load.method)
     def patched_load(self: ReactiveModule, *args, **kwargs):
+        assert original_load is not None
         try:
             original_load(self, *args, **kwargs)
         finally:
@@ -252,11 +256,20 @@ def main(
                         finish.clear()
                         server = None
 
+    original_load = None
+    # The loader is process-wide. Overlapping calls share the first wrapper, even if its caller exits first.
     try:
-        __load.method = patched_load
+        with _load_lock:
+            original_load = next(iter(_loaders.values()), __load.method)
+            if not _loaders:
+                __load.method = wraps(original_load)(patched_load)
+            _loaders[patched_load] = original_load
         run(main())
     finally:
-        __load.method = original_load
+        with _load_lock:
+            _loaders.pop(patched_load, None)
+            if original_load is not None and not _loaders:
+                __load.method = original_load
 
 
 def _display_path(path: str | Path):
