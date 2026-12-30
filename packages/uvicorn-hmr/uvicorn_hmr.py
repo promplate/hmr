@@ -261,9 +261,15 @@ def main(
     try:
         with _load_lock:
             original_load = next(iter(_loaders.values()), __load.method)
-            if not _loaders:
-                __load.method = wraps(original_load)(patched_load)
-            _loaders[patched_load] = original_load
+            try:
+                if not _loaders:
+                    __load.method = wraps(original_load)(patched_load)
+                _loaders[patched_load] = original_load
+            except BaseException:
+                # Roll back an interrupted installation before another caller can capture the wrapper.
+                if not _loaders:
+                    __load.method = original_load
+                raise
         run(main())
     finally:
         with _load_lock:
