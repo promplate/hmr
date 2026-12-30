@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import atexit
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -93,6 +94,7 @@ def _watch() -> None:
     try:
         # Watch the directory so replacing a file on save doesn't detach its inotify watch.
         watch_paths = {source_root / relative for relative in _MANIFEST.reactive_paths}
+        retry_hook = False
         for changes in watch(
             *{path.parent for path in watch_paths},
             recursive=False,
@@ -100,7 +102,11 @@ def _watch() -> None:
             debounce=int(os.getenv("HMR_SGLANG_DEBOUNCE_MS", "300")),
             step=50,
             stop_event=_WATCH_STOP,
+            yield_on_timeout=True,
+            rust_timeout=1000,
         ):
+            if not changes and not retry_hook:
+                continue
             now = time.monotonic()
             with _STATE_LOCK:
                 for change, raw in changes:
@@ -115,7 +121,9 @@ def _watch() -> None:
                         continue
                     _PENDING[path] = {"path": rel, "seen_at": now}
                     event("source_change", path=rel)
-            sync_pending()
+            # Retry a transient hook failure once while idle. Broken source must wait for an edit.
+            result = sync_pending()
+            retry_hook = bool(changes and result.get("hook_failed"))
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
         _WATCHER_ERROR = error
@@ -134,14 +142,44 @@ def _load_handle(module):
     return descriptor.__get__(module, ReactiveModule)
 
 
-def _module_origin(module) -> Path | None:
-    """The live module's own `__file__`, which is the only proof of where its code came from.
+def _reload_modules(modules, path_map):
+    """Reload the provider and its from-import consumers as one batch of name bindings."""
+    from reactivity.hmr.core import HMR_CONTEXT
 
-    `__file__` and `__name__` are in the loader's `STATIC_ATTRS`, so plain attribute access
-    already bypasses the reactive proxy and records no dependency.
-    """
-    file = getattr(module, "__file__", None)
-    return None if file is None else Path(file).resolve()
+    loads = [_load_handle(module) for module in modules]
+    snapshots = []
+    for module, load in zip(modules, loads, strict=True):
+        # Functions keep their original globals dict. The proxy also tracks which names exist.
+        attrs = object.__getattribute__(module, "__dict__")
+        proxy = attrs["_ReactiveModule__namespace_proxy"]
+        snapshots.append((module.__dict__.copy(), set(proxy), attrs["__doc__"], attrs["_ReactiveModule__flags"], load.dirty, set(load.dependencies)))
+
+    batch = HMR_CONTEXT.batch()
+    with batch:
+        try:
+            for load in loads:
+                load.invalidate()
+                load()
+        except BaseException:
+            for module, load, snapshot in zip(modules, loads, snapshots, strict=True):
+                namespace, names, doc, flags, load.dirty, dependencies = snapshot
+                for key in module.__dict__.keys() - namespace.keys():
+                    del module.__dict__[key]
+                module.__dict__.update(namespace)
+                attrs = object.__getattribute__(module, "__dict__")
+                attrs["__doc__"], attrs["_ReactiveModule__flags"] = doc, flags
+                for key, signal in attrs["_ReactiveModule__namespace_proxy"]._keys.items():  # noqa: SLF001
+                    signal.set(key in names)
+                load.dispose()
+                for dependency in dependencies:
+                    dependency.subscribers.add(load)
+                    load.dependencies.add(dependency)
+            batch.callbacks.clear()
+            raise
+        # These consumers already read the new bindings. A second invalidation would let an
+        # attribute read execute a later consumer-only edit outside the manifest's auto_paths.
+        batch.callbacks.difference_update(loads)
+    return sorted(candidate.__name__ for candidate in path_map.values() if _load_handle(candidate).dirty)
 
 
 def sync_pending() -> dict[str, Any]:
@@ -149,7 +187,7 @@ def sync_pending() -> dict[str, Any]:
     if not _INSTALLED:
         return {"installed": False, "published": [], "rejected": []}
 
-    from reactivity.hmr.core import HMR_CONTEXT, get_path_module_map
+    from reactivity.hmr.core import get_path_module_map
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
 
     published: list[dict[str, Any]] = []
@@ -163,7 +201,6 @@ def sync_pending() -> dict[str, Any]:
 
         assert _MANIFEST is not None
         path_map = get_path_module_map()
-        by_name = {module.__name__: module for module in path_map.values()}
 
         retry: list[tuple[Path, dict[str, Any]]] = []
         try:
@@ -174,84 +211,39 @@ def sync_pending() -> dict[str, Any]:
                 error = f"pre-reload hook failed: {type(exc).__name__}: {exc}"
                 _requeue(items)
                 event("rejected", error=error, paths=[record["path"] for _, record in items])
-                return {"installed": True, "published": [], "rejected": [{**record, "error": error} for _, record in items]}
+                return {"installed": True, "published": [], "rejected": [{**record, "error": error} for _, record in items], "hook_failed": True}
 
-            with HMR_CONTEXT.batch():
-                for path, record in items:
-                    rel = record["path"]
-                    if rel not in _MANIFEST.auto_paths:
-                        # Not a retryable condition: the manifest, not the file, is what forbids this.
-                        rejected.append({**record, "error": "not in manifest auto_paths"})
-                        continue
-                    # The loader reports SyntaxError via sys.excepthook and returns normally.
-                    # Check both files before changing either module.
-                    ok, error = syntax_preflight(*(_MANIFEST.path_for(relative) for relative in _MANIFEST.reactive_paths))
-                    if not ok:
-                        retry.append((path, record))
-                        rejected.append({**record, "error": error, "retryable": True})
-                        continue
-                    resolved = path.resolve()
-                    module = path_map.get(resolved)
-                    if module is None:
-                        # The live module came from somewhere else entirely. Publishing against
-                        # this tree would report success while the process keeps the old code, so
-                        # this stays a hard refusal rather than a retry.
-                        rejected.append({**record, "error": "not loaded from this source root: the running process imported this module from elsewhere"})
-                        continue
-                    origin = _module_origin(module)
-                    if origin != resolved:
-                        # The map key matched but the live module's own `__file__` points elsewhere,
-                        # e.g. a site-packages copy shadowing the watched tree. Re-executing it
-                        # would publish this file's bytes into a module the request path never uses.
-                        rejected.append({**record, "error": f"live module origin {origin} does not match the watched source root path {path}"})
-                        continue
+            for path, record in items:
+                rel = record["path"]
+                if rel not in _MANIFEST.auto_paths:
+                    rejected.append({**record, "error": "not in manifest auto_paths"})
+                    continue
+                # The loader reports SyntaxError via sys.excepthook and returns normally.
+                ok, error = syntax_preflight(*(_MANIFEST.path_for(relative) for relative in _MANIFEST.reactive_paths))
+                if not ok:
+                    retry.append((path, record))
+                    rejected.append({**record, "error": error, "retryable": True})
+                    continue
 
-                    # Before invalidating the provider, verify all its forced dependents are loaded
-                    # and came from the same source root. Publishing a new provider without re-executing
-                    # its from-import consumer would leave the old function live.
-                    forced_dependent_names = _MANIFEST.forced_dependents.get(rel, ())
-                    rejected_this = False
-                    for name in forced_dependent_names:
-                        dependent = by_name.get(name)
-                        if dependent is None:
-                            rejected.append({**record, "error": f"forced dependent {name!r} is not loaded"})
-                            rejected_this = True
-                            break
-                        dependent_origin = _module_origin(dependent)
-                        if dependent_origin is None:
-                            rejected.append({**record, "error": f"forced dependent {name!r} has no __file__"})
-                            rejected_this = True
-                            break
-                        try:
-                            dependent_origin.relative_to(_MANIFEST.source_root)
-                        except ValueError:
-                            rejected.append({**record, "error": f"forced dependent {name!r} origin {dependent_origin} is not under source root {_MANIFEST.source_root}"})
-                            rejected_this = True
-                            break
-                    if rejected_this:
-                        continue
-
-                    # All forced dependents passed: now reload the provider and then each dependent.
-                    load = _load_handle(module)
+                # An alias imported later can replace the path index without replacing the
+                # module used by the request path. Check both identities before publishing.
+                dependents = _MANIFEST.forced_dependents.get(rel, ())
+                modules = []
+                for name in (rel.removeprefix("python/").removesuffix(".py").replace("/", "."), *dependents):
+                    expected = _MANIFEST.path_for(f"python/{name.replace('.', '/')}.py").resolve()
+                    module = path_map.get(expected)
+                    if module is None or module is not sys.modules.get(name) or module.__name__ != name or not module.__file__ or Path(module.__file__).resolve() != expected:
+                        rejected.append({**record, "error": f"{name!r} is not loaded from this source root at {expected}"})
+                        break
+                    modules.append(module)
+                else:
                     try:
-                        # With an active subscriber, invalidate() can execute the module immediately.
-                        load.invalidate()
-                        load()
-                        dirty_dependents = sorted(candidate.__name__ for candidate in path_map.values() if getattr(_load_handle(candidate), "dirty", False))
-                        forced_dependents_reexecuted = []
-                        for name in forced_dependent_names:
-                            dependent = by_name[name]  # already verified above
-                            dependent_load = _load_handle(dependent)
-                            dependent_load.invalidate()
-                            dependent_load()
-                            forced_dependents_reexecuted.append(name)
-                        published.append({**record, "mode": "eager", "dirty_dependents": dirty_dependents, "forced_dependents_reexecuted": forced_dependents_reexecuted})
+                        dirty_dependents = _reload_modules(modules, path_map)
                     except Exception as exc:
-                        # The module (or a forced dependent) raised while re-executing. The loader
-                        # is now holding a failed module, so this is not "carry on": keep it
-                        # pending and report it, so a fixed file gets another attempt.
                         retry.append((path, record))
                         rejected.append({**record, "error": f"{type(exc).__name__}: {exc}", "retryable": True})
+                    else:
+                        published.append({**record, "mode": "eager", "dirty_dependents": dirty_dependents, "forced_dependents_reexecuted": list(dependents)})
         finally:
             if retry:
                 _requeue(retry)

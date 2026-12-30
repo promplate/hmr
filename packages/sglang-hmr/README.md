@@ -66,7 +66,7 @@ The manifest must list both files in `files` and `reactive_paths`. Only the prov
 
 A manifest recording the source root, per-file SHA-256, and reactive paths is generated at startup, or verified if you pass `--hmr-manifest`. A missing file, a stale hash, a mismatched source root, a missing or extra path or module, a missing field, a wrongly typed field, unparsable JSON, or an unknown schema version fails immediately, before anything is watched — and a `--hmr-manifest` is verified by the wrapper too. Source files are never modified by this package.
 
-Publication also verifies the source root against reality: an in-scope file the live process did not import from that root is **rejected**, not reported as published. This is what catches a source root that is only a copy of an installed SGLang — the process is running the installed one, so no edit to the copy can reach it.
+Publication checks both modules against their canonical imports and source paths. If either reload raises, the runtime restores the previous bindings in both modules. It cannot undo in-place mutations, disposal hooks or other side effects. A failed pre-reload hook gets one retry while the watcher is idle.
 
 ## Capability limits
 
