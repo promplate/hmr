@@ -110,9 +110,11 @@ import uvicorn
 
 _shutdown = uvicorn.Server.shutdown
 
+
 def shutdown(self, *args, **kwargs):
     send_reload_signal()
     return _shutdown(self, *args, **kwargs)
+
 
 uvicorn.Server.shutdown = shutdown
 ```
