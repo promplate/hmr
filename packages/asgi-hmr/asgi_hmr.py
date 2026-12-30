@@ -13,7 +13,7 @@ ignores cancellation keeps its generation's resources alive until it returns.
 import asyncio
 import sys
 from collections import deque
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, MutableMapping
+from collections.abc import Awaitable, Callable, Coroutine, MutableMapping
 from contextlib import suppress
 from contextvars import Context as TaskContext
 from contextvars import copy_context
@@ -179,9 +179,9 @@ class _Lifespan:
 
 @dataclass(eq=False)
 class _Call:
-    task: asyncio.Task
     kind: str
     send_raw: Send
+    task: asyncio.Task | None = None
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closed: bool = False
     expired: bool = False
@@ -201,7 +201,8 @@ class _Call:
         # unrelated cancellations and can be reset by a handler doing cleanup.
         if not self.finished and not self.expired:
             self.expired = True
-            self.task.cancel()
+            if self.task is not None:
+                self.task.cancel()
 
     async def finish(self, timeout: float):
         self.finished = True
@@ -396,17 +397,6 @@ class HotReload:
         """Close scope/reload admission before a server starts its request wait."""
         self._closing = True
 
-    def cancel_calls(self, tasks: Iterable[asyncio.Task]):
-        """Cancel server requests once, including any already draining on reload."""
-        remaining = set(tasks)
-        for generation in self.retired + ((self.current,) if self.current is not None else ()):
-            for call in generation._calls:
-                if call.task in remaining:
-                    call.expire()
-                    remaining.discard(call.task)
-        for task in remaining:
-            task.cancel(msg="Task cancelled, timeout graceful shutdown exceeded")
-
     def _start_shutdown(self):
         self.stop_accepting()
         if self._shutdown_task is None:
@@ -535,8 +525,6 @@ class HotReload:
             else:
                 await send({"type": "websocket.close", "code": 1012})
             return
-        task = asyncio.current_task()
-        assert task is not None
         # Servers shallow-copy lifespan state. Apply only request-local changes over the
         # generation so an inherited value cannot mask a newer one from startup.
         state = generation.state.copy()
@@ -549,7 +537,7 @@ class HotReload:
                 if key not in inherited or inherited[key] is not value:
                     state[key] = value
 
-        call = _Call(task, scope["type"], send)
+        call = _Call(scope["type"], send)
         # No await between selection and registration: a swap cannot miss a scope.
         generation._calls.add(call)
         generation._idle.clear()
@@ -560,12 +548,26 @@ class HotReload:
                 call.closed = True
             return message
 
-        try:
-            await generation.app({**scope, "state": state}, receive_message, call.send)
-        finally:
+        async def serve():
+            call.task = asyncio.current_task()
             try:
-                await call.finish(self.shutdown_timeout)
+                if not call.expired:
+                    await generation.app({**scope, "state": state}, receive_message, call.send)
             finally:
-                generation._calls.discard(call)
-                if not generation.active:
-                    generation._idle.set()
+                try:
+                    await call.finish(self.shutdown_timeout)
+                finally:
+                    generation._calls.discard(call)
+                    if not generation.active:
+                        generation._idle.set()
+
+        # A protocol server may cancel its request task independently of a drain.
+        # Relay either deadline once so a later one cannot interrupt handler cleanup.
+        handler = asyncio.create_task(serve())
+        try:
+            await asyncio.shield(handler)
+        except asyncio.CancelledError:
+            if not handler.done():
+                call.expire()
+                await asyncio.shield(handler)
+            raise

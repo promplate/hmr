@@ -291,8 +291,8 @@ def main(
                         await super()._wait_tasks_to_complete()
                 except TimeoutError:
                     logger.error("Cancel %s running task(s), timeout graceful shutdown exceeded", len(self.server_state.tasks))
-                    assert wrapper is not None
-                    wrapper.cancel_calls(refresh_tasks.get(task, task) for task in self.server_state.tasks)
+                    for task in tuple(self.server_state.tasks):
+                        task.cancel(msg="Task cancelled, timeout graceful shutdown exceeded")
                     await super()._wait_tasks_to_complete()
 
         return _Server, Config
@@ -314,7 +314,6 @@ def main(
     need_restart = True
     server = None
     wrapper = None
-    refresh_tasks = {}
     finish = Event()
 
     async def main():
@@ -339,7 +338,7 @@ def main(
                 )
             # Refresh subscriptions must outlive retiring generations. Keep lifespan on
             # HotReload so it sees the app's own state, failures and full shutdown.
-            serving = _with_refresh(wrapper, refresh_tasks) if wrapper is not None and refresh else wrapper
+            serving = _with_refresh(wrapper) if wrapper is not None and refresh else wrapper
             while need_restart:
                 need_restart = False
                 with reloader.error_filter:
@@ -413,17 +412,15 @@ def _try_patch(app):
         raise
 
 
-def _with_refresh(app, tasks):
+def _with_refresh(app):
     from asyncio import current_task
     from contextvars import ContextVar
 
-    # The HTML middleware runs its ASGI target in a child task. Cancel that
-    # handler once, never its parent while the handler is flushing cleanup.
+    # The HTML middleware runs its ASGI target in a child task.
     owner = ContextVar("uvicorn_request")
 
     async def handle(scope, receive, send):
         parent = owner.get()
-        tasks[parent] = current_task()
         streaming = False
 
         async def forward(message):
@@ -439,7 +436,6 @@ def _with_refresh(app, tasks):
         try:
             await app(scope, receive, forward)
         finally:
-            del tasks[parent]
             # BaseHTTPMiddleware would otherwise synthesize a final chunk for an interrupted stream.
             if streaming:
                 parent.cancel()

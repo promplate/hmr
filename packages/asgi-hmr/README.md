@@ -89,10 +89,10 @@ actually exits, provided the host keeps the event loop running. The Uvicorn
 adapter awaits this cleanup before leaving its loop, including failed startup.
 
 Server adapters can call synchronous `wrapper.stop_accepting()` before waiting
-for connections, preventing new scopes and in-flight reload commits. At the
-drain deadline, pass the outstanding request tasks to `wrapper.cancel_calls(tasks)`.
-It rejects late response bodies and coordinates cancellation with any pending
-generation drain so that cleanup can finish uninterrupted. The normal
+for connections, preventing new scopes and in-flight reload commits. Each handler
+runs in its own task with a copy of the request context. The first server or
+drain cancellation reaches the handler. A second cancellation cannot interrupt
+its cleanup. Late response bodies are rejected. The normal
 ASGI shutdown message then performs ordered cleanup. `await wrapper.shutdown()`
 provides the same idempotent cleanup when a server returns without delivering
 that message; repeated calls share one shutdown task.
