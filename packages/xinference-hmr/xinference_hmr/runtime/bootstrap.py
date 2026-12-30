@@ -297,6 +297,11 @@ def _watch() -> None:
         event("watcher_failed", error=f"{type(exc).__name__}: {exc}")
 
 
+def _revision(path: Path) -> tuple[int, int, int]:
+    stat = path.stat()
+    return stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 def _load_handle(module):
     """Access the intentionally private loader from a core-owned frame."""
     from reactivity.hmr import core
@@ -480,12 +485,17 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
                         if dependent := by_name.get(name):
                             dependents_snapshots.append((dependent, _snapshot_module_state(dependent)))
                     try:
-                        # Account for the file at load time. A newer watcher record owns its own baseline.
-                        with _STATE_LOCK:
-                            if path not in _PENDING:
-                                _FILE_DIGESTS[rel] = sha256(path)
+                        before = _revision(path)
                         load.invalidate()
                         load()
+                        # The loader reads the file independently. A save during that read needs
+                        # another pass even if its contents revert before the watcher debounces.
+                        digest = sha256(path)
+                        with _STATE_LOCK:
+                            if _revision(path) != before:
+                                _PENDING.setdefault(path, record)
+                            elif path not in _PENDING:
+                                _FILE_DIGESTS[rel] = digest
                         dirty_dependents = sorted(_module_name(candidate) for candidate in path_map.values() if getattr(_load_handle(candidate), "dirty", False))
                         forced_dependents_reexecuted = []
                         for name in _MANIFEST.forced_dependents.get(rel, ()):
