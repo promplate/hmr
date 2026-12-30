@@ -21,6 +21,7 @@ RUNNER_LOG="$OUT/runner-full.log"
 STAGE="startup"
 RUN_EXIT="null"
 RUN_PID=""
+LOG_PID=""
 BASE_IMAGE_ID=""
 BASE_IMAGE_DIGEST=""
 DERIVED_IMAGE_ID=""
@@ -33,6 +34,10 @@ cleanup() {
   if [[ -n "$RUN_PID" ]] && kill -0 "$RUN_PID" 2>/dev/null; then
     kill -TERM "$RUN_PID" 2>/dev/null || true
     wait "$RUN_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$LOG_PID" ]]; then
+    exec {LOG_FD}>&-
+    if ! wait "$LOG_PID" && [[ "$status" -eq 0 ]]; then status=1; fi
   fi
   local records=() created_total=0 removed_total=0 cleanup_failed=false entry role cidfile name cid remaining created removed failed
   for entry in "meta:$OUT/meta.cid:$META_NAME" "smoke:$OUT/smoke.cid:$SMOKE_NAME"; do
@@ -131,8 +136,10 @@ smoke() {
     --pyth-revision "$PYTH_REVISION" \
     --expected-core-sha256 "$EXPECTED_CORE_SHA256"
 }
-# Keep $! on the lock waiter and then the Docker client, so cancellation cannot leave a queued launch.
-smoke > >(tee "$OUT/smoke-console.log" | tee -a "$RUNNER_LOG") 2>&1 &
+# Track the logger separately so cleanup can drain it after the lock waiter or Docker client exits.
+exec {LOG_FD}> >(tee -a "$OUT/smoke-console.log" "$RUNNER_LOG")
+LOG_PID=$!
+smoke >&"$LOG_FD" 2>&1 &
 RUN_PID=$!
 set +e
 wait "$RUN_PID"
