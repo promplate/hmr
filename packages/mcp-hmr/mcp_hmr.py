@@ -310,6 +310,11 @@ async def mcp_server(target: str):
         find = finder.find_spec
         imports = []
 
+        def record(item):
+            # The host may execute a saved spec after its finder has been removed.
+            if finder in _finders:
+                imports.append(item)
+
         def resolve(fullname, path, target=None):
             spec = find(fullname, path, target)
             if spec and spec.origin:
@@ -321,7 +326,7 @@ async def mcp_server(target: str):
                     spec.origin = str(origin)
                 spec.loader = _target(origin, spec.parent) or _Target(origin, spec)
                 # A spec found during startup may be loaded after we switch to the shared list.
-                spec.loader_state = lambda item: imports.append(item)
+                spec.loader_state = record
             return spec
 
         finder.find_spec = resolve
