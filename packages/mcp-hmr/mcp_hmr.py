@@ -19,7 +19,9 @@ def _notifier(app):
     from anyio import BrokenResourceError, ClosedResourceError
 
     server = app._mcp_server  # noqa: SLF001
-    if not hasattr(app, "notify_tools_changed"):  # FastMCP < 4.2.5
+    if hasattr(app, "notify_tools_changed"):  # FastMCP 4.2.5+
+        publisher = app
+    else:
         # Older stdio runners override FastMCP's defaults to advertise only tool changes.
         initialize = server.create_initialization_options
 
@@ -27,6 +29,15 @@ def _notifier(app):
             return initialize(None, *args, **kwargs)
 
         server.create_initialization_options = advertise
+        publisher = None
+        if hasattr(server, "add_request_handler"):  # Early FastMCP 4 lacks a listen handler.
+            from mcp.server.mcpserver import Context  # type: ignore
+            from mcp.server.subscriptions import InMemorySubscriptionBus, ListenHandler  # type: ignore
+            from mcp.types import SubscriptionsListenRequestParams  # type: ignore
+
+            bus = InMemorySubscriptionBus()
+            server.add_request_handler("subscriptions/listen", SubscriptionsListenRequestParams, ListenHandler(bus))
+            publisher = Context(subscriptions=bus)
 
     connections = WeakSet()
     if hasattr(server, "add_notification_handler"):  # mcp 2.x
@@ -60,6 +71,11 @@ def _notifier(app):
                 getLogger(__name__).exception("MCP notification failed in %s", send_change.__name__)
 
     async def notify():
+        if publisher is not None:
+            try:
+                await gather(publisher.notify_tools_changed(), publisher.notify_resources_changed(), publisher.notify_prompts_changed())
+            except Exception:
+                getLogger(__name__).exception("Failed to notify MCP subscribers")
         await gather(*(send(c) for c in connections))
 
     return notify
