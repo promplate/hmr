@@ -188,7 +188,7 @@ def _unwatch(finder):
         _clear_imports(_imports)
 
 
-def _load(module, stack, imports):
+def _load(module, stack):
     from reactivity.hmr.core import ReactiveModule, _loader
 
     path = Path(module)
@@ -206,9 +206,11 @@ def _load(module, stack, imports):
     if new := entry is None and source is None:
         key = str(path)
         sys.modules[key] = source = module_from_spec(ModuleSpec(key, _loader, origin=key))
-    elif entry is None and source is not None and (imports.get(source.__name__) or _imports.get(source.__name__)) is source.__spec__:
-        # Pin the read path on promotion without changing symlink-relative __file__.
+    elif entry is None and source is not None and source.__file__ != str(path) and (spec := _imports.get(source.__name__)) is not None and spec is source.__spec__:
+        # on_dispose resolves __file__ from module globals. Pin only promoted helpers.
         object.__setattr__(source, "_ReactiveModule__file", path)
+        object.__setattr__(source, "__file__", str(path))
+        vars(source)["__file__"] = spec.origin = str(path)
     entry = entry or _Target(path, source)
     entry.users += 1
     if new:
@@ -259,16 +261,19 @@ async def mcp_server(target: str):
         def resolve(fullname, path, target=None):
             spec = find(fullname, path, target)
             if spec and spec.origin:
-                if active := _targets.get(Path(spec.origin).resolve()):
+                origin = Path(spec.origin).resolve()
+                if active := _targets.get(origin):
                     spec.loader = active
                 else:
+                    if fullname == module:
+                        spec.origin = str(origin)
                     imports[fullname] = spec
             return spec
 
         finder.find_spec = resolve
         call_pre_reload_hooks()
         try:
-            source = _load(module, stack, imports)
+            source = _load(module, stack)
             tasks = await stack.enter_async_context(TaskGroup())
             pending = stack.enter_context(ExitStack())
             reload_app = stack.enter_context(HMR_CONTEXT.effect(refresh, call_immediately=False))
