@@ -1,9 +1,10 @@
 import sys
-from asyncio import gather
-from contextlib import ExitStack
+from asyncio import TaskGroup, gather
+from contextlib import ExitStack, asynccontextmanager
 from importlib import import_module
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec, module_from_spec
+from inspect import signature
 from pathlib import Path
 from weakref import WeakSet
 
@@ -52,49 +53,42 @@ def _notifier(app):
     return notify
 
 
+def _proxy():
+    from fastmcp import FastMCP, server
+
+    if create_proxy := getattr(server, "create_proxy", None):  # FastMCP 3+
+        from fastmcp.server.providers import AggregateProvider, FastMCPProvider  # type: ignore
+
+        slot = AggregateProvider()
+        base = FastMCP("proxy", providers=[slot])  # type: ignore
+
+        def update(app):
+            # Each proxy owns its metadata cache. Let FastMCP negotiate the protocol for each request.
+            slot.providers[:] = [FastMCPProvider(create_proxy(app))]
+
+    else:
+        from fastmcp.server.proxy import FastMCPProxy, ProxyClient
+
+        client: ProxyClient
+        base = FastMCPProxy(name="proxy", client_factory=lambda: client.new(), include_fastmcp_meta=False)
+
+        def update(app):
+            nonlocal client
+            client = ProxyClient(app)
+
+    return base, update
+
+
 def mcp_server(target: str):
     module, attr = target.rsplit(":", 1)
 
-    from asyncio import Event, Lock, TaskGroup
-    from contextlib import asynccontextmanager, contextmanager, suppress
-
-    import mcp.server
-    from fastmcp import FastMCP
-    from fastmcp.server.proxy import ProxyClient
     from reactivity import async_effect, derived
     from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, _loader
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
 
-    base_app = FastMCP(name="proxy", include_fastmcp_meta=False)
+    base_app, update = _proxy()
     notify = _notifier(base_app)
     pending = ExitStack()
-
-    @contextmanager
-    def mount(app: FastMCP | mcp.server.FastMCP):
-        base_app.mount(proxy := FastMCP.as_proxy(ProxyClient(app)), as_proxy=False)
-        try:
-            yield
-        finally:  # unmount
-            for mounted_server in list(base_app._mounted_servers):  # noqa: SLF001
-                if mounted_server.server is proxy:
-                    base_app._mounted_servers.remove(mounted_server)  # noqa: SLF001
-                    # for older FastMCP versions
-                    with suppress(AttributeError):
-                        base_app._tool_manager._mounted_servers.remove(mounted_server)  # type: ignore  # noqa: SLF001
-                        base_app._resource_manager._mounted_servers.remove(mounted_server)  # type: ignore  # noqa: SLF001
-                        base_app._prompt_manager._mounted_servers.remove(mounted_server)  # type: ignore  # noqa: SLF001
-                    break
-
-    lock = Lock()
-
-    async def using(app: FastMCP | mcp.server.FastMCP, stop_event: Event, finish_event: Event):
-        async with lock:
-            with mount(app):
-                # Newer edits supersede all three notifications, even if a previous send is blocked.
-                pending.close()
-                pending.callback(tg.create_task(notify()).cancel)
-                await stop_event.wait()
-                finish_event.set()
 
     if Path(module).is_file():  # module:attr
 
@@ -110,21 +104,16 @@ def mcp_server(target: str):
         def get_app():
             return getattr(import_module(module), attr)
 
-    stop_event: Event | None = None
-    finish_event: Event = ...  # type: ignore
     tg: TaskGroup = ...  # type: ignore
 
     @async_effect(context=HMR_CONTEXT, call_immediately=False)
     async def main():
-        nonlocal stop_event, finish_event
-
-        if stop_event is not None:
-            stop_event.set()
-            await finish_event.wait()
-
-        app = get_app()
-
-        tg.create_task(using(app, stop_event := Event(), finish_event := Event()))
+        update(get_app())
+        # SDK 1.x may validate a call against the last tools/list before it reaches the proxy.
+        getattr(base_app._mcp_server, "_tool_cache", {}).clear()  # noqa: SLF001
+        # Newer edits supersede all three notifications, even if a previous send is blocked.
+        pending.close()
+        pending.callback(tg.create_task(notify()).cancel)
 
     class Reloader(AsyncReloader):
         def __init__(self):
@@ -143,8 +132,6 @@ def mcp_server(target: str):
             self.stop_watching()
             main.dispose()
             pending.close()
-            if stop_event:
-                stop_event.set()
 
     @asynccontextmanager
     async def _():
@@ -159,8 +146,12 @@ async def run_with_hmr(target: str, log_level: str | None = None, transport="std
     async with mcp_server(target) as mcp:
         match transport:
             case "stdio":
-                await mcp.run_stdio_async(show_banner=False, log_level=log_level)
+                # FastMCP 2.12 lacks log_level on stdio and json_response on HTTP.
+                options = {"log_level": log_level} if "log_level" in signature(mcp.run_stdio_async).parameters else {}
+                await mcp.run_stdio_async(show_banner=False, **options)
             case "http" | "streamable-http":
+                if "json_response" not in signature(mcp.run_http_async).parameters:
+                    kwargs.pop("json_response", None)
                 await mcp.run_http_async(log_level=log_level, **kwargs)
             case "sse":
                 # for older FastMCP versions

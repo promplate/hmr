@@ -5,11 +5,14 @@
 
 Provides [Hot Module Reloading](https://pyth-on-line.promplate.dev/hmr) for MCP/FastMCP servers.
 
-It acts as **a drop-in replacement for `mcp run path:app` or `fastmcp run path:app`.** Both [FastMCP v2](https://github.com/jlowin/fastmcp) and the [official python SDK](https://github.com/modelcontextprotocol/python-sdk) are supported. Compatible libraries like [mcp-use](https://github.com/mcp-use/mcp-use/tree/main/libraries/python) are also supported.
+Use [FastMCP](https://github.com/PrefectHQ/fastmcp) 2.12+ or 3.x with the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) 1.x, or FastMCP 4.x with SDK 2.x. Both SDK and FastMCP servers run through a FastMCP proxy. Compatible libraries like [mcp-use](https://github.com/mcp-use/mcp-use/tree/main/libraries/python) are also supported.
 
 > [!TIP]
 >
 > Here's the thing: With this package, you don't need to restart your MCP server on every code change. Just save your files, and the server automatically uses the latest code without dropping client connections.
+
+> [!WARNING]
+> Configure authentication and custom HTTP routes on the outer app. The proxy does not inherit them from the target.
 
 ## CLI Usage
 
@@ -95,11 +98,11 @@ This is useful when you want to extend your server with additional features like
 
 ### List Changed Notifications
 
-After each HMR remount, `mcp-hmr` automatically sends `list_changed` notifications for tools, resources, and prompts to connected clients.
+After each reload, `mcp-hmr` automatically sends `list_changed` notifications for tools, resources, and prompts to connected clients.
 
 This matters because many MCP clients cache the initial lists they receive. Without these notifications, newly added or removed tools/resources/prompts may stay invisible until you fully restart the server.
 
-Clients using the initialization handshake receive these notifications automatically.
+Clients using the initialization handshake receive these notifications automatically. On FastMCP 4, refresh `tools/list` after changing an `x-mcp-header` mapping so HTTP clients use the latest `Mcp-Param-*` headers.
 
 > [!NOTE]
 >
