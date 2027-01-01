@@ -301,6 +301,14 @@ def _watch() -> None:
         event("watcher_failed", error=f"{type(exc).__name__}: {exc}")
 
 
+def _revision(path: Path) -> tuple[int, int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 def _load_handle(module):
     """Access the intentionally private loader from a core-owned frame."""
     from reactivity.hmr import core
@@ -454,12 +462,15 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
         assert _MANIFEST is not None
         path_map = get_path_module_map()
         by_name = {_module_name(module): module for module in path_map.values()}
+        revisions: dict[Path, tuple[int, int, int] | None] = {}
         try:
             # Inside the `try`: a raising pre-hook must still run the post-hooks, and must not
             # swallow the items this call already drained out of `_PENDING`.
             call_pre_reload_hooks()
             with HMR_CONTEXT.batch():
                 for path, record in items:
+                    # A pre-reload hook can rewrite the file on every pass. Preflight already sees that edit.
+                    revisions[path] = _revision(path)
                     rel = record["path"]
                     if rel not in _MANIFEST.auto_paths and not force:
                         rejected.append({**record, "error": "not in manifest auto_paths"})
@@ -537,22 +548,23 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
             # read, which is the half-published namespace rollback prevents, so settle the flag again.
             for module_obj, snapshot_dirty in rolled_back.items():
                 _load_handle(module_obj).dirty = snapshot_dirty
+            # Preflight and reload read independently. A save during either needs another pass,
+            # even if it reverts before the watcher debounces or the candidate was rejected.
+            with _STATE_LOCK:
+                for path, record in items:
+                    if path not in settled or path in _PENDING:
+                        continue
+                    try:
+                        digest = sha256(path)
+                    except ScopeError:
+                        _FILE_DIGESTS.pop(record["path"], None)
+                        continue
+                    if _revision(path) != revisions[path]:
+                        _PENDING[path] = record
+                    else:
+                        _FILE_DIGESTS[record["path"]] = digest
             call_post_reload_hooks()
 
-    # Decided items are accounted for, so the rescan baseline must move to what is on disk now.
-    # Published and rejected alike: a rejected file that a later rescan re-queued unchanged would
-    # be re-attempted at every boundary, failing the same way each time.
-    assert _MANIFEST is not None  # still holds; the prior assert survived exception paths
-    for item in (*published, *rejected):
-        relative = item.get("path")
-        if not isinstance(relative, str) or relative not in _MANIFEST.reactive_paths:
-            continue
-        try:
-            digest = sha256(_MANIFEST.path_for(relative))
-        except ScopeError:
-            continue
-        with _STATE_LOCK:
-            _FILE_DIGESTS[relative] = digest
     for item in published:
         event("published", **item)
     for item in rejected:
