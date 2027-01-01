@@ -97,7 +97,7 @@ def _proxy():
 
 
 @asynccontextmanager
-async def mcp_server(target: str, *, _preloaded=None):
+async def mcp_server(target: str):
     from reactivity.hmr import fs
     from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, ReactiveModule, _loader
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
@@ -135,11 +135,22 @@ async def mcp_server(target: str, *, _preloaded=None):
         if (pkg := sys.modules.get(parent)) and vars(pkg).get(child) is mod:
             getattr(pkg, "_ReactiveModule__namespace_proxy", vars(pkg)).pop(child)
 
+    def track_parents():
+        # find_spec can load parent packages before mcp_server starts.
+        for mod in preloaded:
+            if module.startswith(mod.__name__ + "."):
+                _loader.exec_module(mod)
+
     class Reloader(AsyncReloader):
         loaded = False
 
-        def load(self, before):
+        def load(self, before, files=()):
             with self.error_filter:
+                if files:
+                    # Pull changed dependencies without reimporting an unchanged parent inside the event loop.
+                    with HMR_CONTEXT.effect(track_parents), HMR_CONTEXT.batch():
+                        for path in files:
+                            fs.notify(path)
                 if is_file and module not in sys.modules:
                     self.source = sys.modules[module] = module_from_spec(ModuleSpec(module, _loader, origin=module))
                     _loader.exec_module(self.source)
@@ -162,14 +173,14 @@ async def mcp_server(target: str, *, _preloaded=None):
                 with self.error_filter:
                     call_pre_reload_hooks()
                     failed.close()
-                    self.load(set(ReactiveModule.instances.values()))
+                    self.load(set(ReactiveModule.instances.values()), files)
 
     async with AsyncExitStack() as stack:
         reloader = Reloader(".")
         stack.callback(sys.meta_path.remove, sys.meta_path[0])  # AsyncReloader installs a finder but does not remove it.
         reloader.error_filter.exclude_filenames.add(__file__)
         call_pre_reload_hooks()
-        before = set(ReactiveModule.instances.values()) if _preloaded is None else _preloaded
+        preloaded = set(ReactiveModule.instances.values())
         is_file = Path(module).is_file()  # noqa: ASYNC240
         if not is_file and module not in sys.modules and find_spec(module) is None:
             raise ModuleNotFoundError(f"No module named {module!r}", name=module)
@@ -178,14 +189,14 @@ async def mcp_server(target: str, *, _preloaded=None):
         tasks = await stack.enter_async_context(TaskGroup())
         pending = stack.enter_context(ExitStack())
         reload_app = stack.enter_context(HMR_CONTEXT.effect(refresh, call_immediately=False))
-        reloader.load(before)
+        reloader.load(preloaded)
         tasks.create_task(reloader.start_watching())
         stack.callback(reloader.stop_watching)
         yield base_app
 
 
-async def run_with_hmr(target: str, log_level: str | None = None, transport="stdio", *, _preloaded=None, **kwargs):
-    async with mcp_server(target, _preloaded=_preloaded) as mcp:
+async def run_with_hmr(target: str, log_level: str | None = None, transport="stdio", **kwargs):
+    async with mcp_server(target) as mcp:
         match transport:
             case "stdio":
                 # FastMCP 2.12 lacks log_level on stdio and json_response on HTTP.
@@ -260,12 +271,9 @@ def cli(argv: list[str] = sys.argv[1:]):
         sys.path.insert(0, str(file.parent))
     else:
         if "." in module_or_path:  # find_spec may cause implicit imports of parent packages
-            from reactivity.hmr.core import ReactiveModule, patch_meta_path
-            from reactivity.hmr.fs import setup_fs_audithook
+            from reactivity.hmr.core import patch_meta_path
 
-            kwargs["_preloaded"] = set(ReactiveModule.instances.values())
             patch_meta_path()
-            setup_fs_audithook()  # Track parent package reads on hmr 0.7.0–0.7.2.
 
         if find_spec(module_or_path) is None:
             parser.exit(1, f"The target '{module_or_path}' not found. Please provide a valid module name or a file path.")

@@ -13,7 +13,7 @@ classifiers = [
 ]
 dependencies = [
     "fastmcp>=2.12,<5",
-    "hmr~=0.7.0",
+    "hmr~=0.7.3",
 ]
 dynamic = ["version"]
 
