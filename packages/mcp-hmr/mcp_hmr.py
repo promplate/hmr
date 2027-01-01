@@ -119,15 +119,22 @@ def _proxy():
     return base, replace
 
 
-class _AliasLoader(Loader):
-    # HMR tracks one module per path, whether loaded by name or by mcp_server.
-    def __init__(self, source):
+_targets: dict[Path, "_Target"] = {}
+
+
+class _Target(Loader):
+    # Only alias running targets. Ordinary imports can share a file but have different packages.
+    users = 0
+
+    def __init__(self, path, source):
+        self.path = path
         self.source = source
         self.spec = source.__spec__
+        self.aliases: set[str] = set()
+        _targets[path] = self
 
     def create_module(self, spec):
-        if isinstance(self.spec, _FileSpec):
-            self.spec.aliases.add(spec.name)
+        self.aliases.add(spec.name)
         if spec.submodule_search_locations is not None and spec.origin:
             spec.submodule_search_locations[:] = [str(Path(spec.origin).parent)]
             # Python won't rebind cached children when recreating their parent.
@@ -140,41 +147,73 @@ class _AliasLoader(Loader):
     def exec_module(self, module):
         module.__spec__ = self.spec  # importlib temporarily assigned the alias spec.
 
+    def release(self):
+        self.users -= 1
+        if not self.users and not self.aliases:
+            self.close()
+        # Cached imports bypass the finder, so other servers may still depend on shared targets.
+        if not any(t.users for t in _targets.values()):
+            for target in tuple(_targets.values()):
+                target.close()
 
-class _FileSpec(ModuleSpec):
-    users = 0
-    aliases: set[str]
-
-    def release(self, source):
+    def close(self):
         from reactivity.hmr.core import ReactiveModule
 
-        self.users -= 1
-        if not self.users:
-            # The file watcher otherwise keeps the module alive through its subscriptions.
-            source._ReactiveModule__load.dispose()  # noqa: SLF001
-            for name in self.aliases:
-                if sys.modules.get(name) is source:
-                    del sys.modules[name]
-                parent, _, child = name.rpartition(".")
-                if (package := sys.modules.get(parent)) and vars(package).get(child) is source:
-                    del vars(package)[child]
-                    if isinstance(package, ReactiveModule):
-                        # Clear the key without triggering a reimport during teardown.
-                        package._ReactiveModule__namespace_proxy._keys[child]._value = False  # type: ignore  # noqa: SLF001
+        del _targets[self.path]
+        if self.spec.name == str(self.path):
+            self.source._ReactiveModule__load.dispose()  # noqa: SLF001
+            self.aliases.add(self.spec.name)
+        for name in self.aliases:
+            if sys.modules.get(name) is self.source:
+                del sys.modules[name]
+            parent, _, child = name.rpartition(".")
+            if (package := sys.modules.get(parent)) and vars(package).get(child) is self.source:
+                del vars(package)[child]
+                if isinstance(package, ReactiveModule):
+                    # Clear the key without triggering a reimport during teardown.
+                    package._ReactiveModule__namespace_proxy._keys[child]._value = False  # type: ignore  # noqa: SLF001
+
+
+def _load(module, stack):
+    from reactivity.hmr.core import ReactiveModule, _loader
+
+    path = Path(module)
+    source = None
+    if not path.is_file():
+        source = import_module(module)
+        if not isinstance(source, ReactiveModule) or not source.__file__:
+            return source
+        path = Path(source.__file__)
+    path = path.resolve()
+    entry = _targets.get(path)
+    # A running server may have imported this file before it became a target.
+    if source is None and entry is None and _targets and (live := ReactiveModule.instances.get(path)) and sys.modules.get(live.__name__) is live:
+        source = live
+    if new := entry is None and source is None:
+        key = str(path)
+        sys.modules[key] = source = module_from_spec(ModuleSpec(key, _loader, origin=key))
+    entry = entry or _Target(path, source)
+    entry.users += 1
+    stack.callback(entry.release)
+    if new:
+        _loader.exec_module(entry.source)
+    return entry.source
 
 
 @asynccontextmanager
 async def mcp_server(target: str):
     from reactivity.hmr import fs
-    from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, ReactiveModule, _loader
+    from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
 
     module, attr = target.rsplit(":", 1)
     base_app, update = _proxy()
     notify = _notifier(base_app)
 
+    errors = nullcontext()
+
     def refresh():
-        with nullcontext() if starting else reloader.error_filter:
+        with errors:
             update(getattr(source, attr))
             # Newer edits supersede all three notifications, even if a previous send is blocked.
             pending.close()
@@ -193,16 +232,12 @@ async def mcp_server(target: str):
         # Reuse the target while letting Python bind the alias on its parent package.
         find = finder.find_spec
 
-        def loaded(path):
-            source = ReactiveModule.instances.get(path)
-            return source if source and sys.modules.get(source.__name__) is source else None
-
         def resolve(fullname, path, target=None):
             spec = find(fullname, path, target)
             if spec and spec.origin:
                 origin = Path(spec.origin).resolve()
-                if active := loaded(origin):
-                    spec.loader = _AliasLoader(active)
+                if active := _targets.get(origin):
+                    spec.loader = active
                 elif fullname == module:  # Pin the target, but keep helpers' symlink-relative __file__.
                     spec.origin = str(origin)
             return spec
@@ -210,30 +245,13 @@ async def mcp_server(target: str):
         finder.find_spec = resolve
         call_pre_reload_hooks()
         try:
-            path = Path(module)
-            if path.is_file():  # noqa: ASYNC240
-                # Match HMR's resolved path so aliases share one reactive module.
-                path = path.resolve()  # noqa: ASYNC240
-                if (source := loaded(path)) is None:
-                    key = str(path)
-                    sys.modules[key] = source = module_from_spec(_FileSpec(key, _loader, origin=key))
-            else:
-                source = sys.modules.get(module) or import_module(module)
-
-            if isinstance(spec := source.__spec__, _FileSpec):
-                spec.users += 1
-                stack.callback(spec.release, source)
-                if spec.users == 1:
-                    spec.aliases = {spec.name}
-                    _loader.exec_module(source)
-
+            source = _load(module, stack)
             tasks = await stack.enter_async_context(TaskGroup())
             pending = stack.enter_context(ExitStack())
             reload_app = stack.enter_context(HMR_CONTEXT.effect(refresh, call_immediately=False))
             # Before hmr 0.7.4, effects run outside the reloader's error filter.
-            starting = True
             reload_app()
-            starting = False
+            errors = reloader.error_filter
         finally:
             call_post_reload_hooks()
 
