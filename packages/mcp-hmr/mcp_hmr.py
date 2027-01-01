@@ -2,6 +2,7 @@ import sys
 from asyncio import TaskGroup, gather
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, nullcontext
 from importlib import import_module
+from importlib.abc import Loader
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec, module_from_spec
 from inspect import signature
@@ -118,23 +119,35 @@ def _proxy():
     return base, replace
 
 
-class _FileSpec(ModuleSpec):
-    # Multiple servers can use the same file and exit in either order.
+class _FileSpec(ModuleSpec, Loader):
+    # Importing an active target by name must return the same module. HMR tracks one per path.
     users = 0
+    aliases: set[str]
+
+    def create_module(self, spec):
+        self.aliases.add(spec.name)
+        return sys.modules[self.name]
+
+    def exec_module(self, module):
+        module.__spec__ = self  # importlib temporarily assigned the alias spec.
 
     def release(self, source):
         self.users -= 1
         if not self.users:
             # The file watcher otherwise keeps the module alive through its subscriptions.
             source._ReactiveModule__load.dispose()  # noqa: SLF001
-            if sys.modules.get(self.name) is source:
-                del sys.modules[self.name]
+            for name in self.aliases:
+                if sys.modules.get(name) is source:
+                    del sys.modules[name]
+                parent, _, child = name.rpartition(".")
+                if (package := sys.modules.get(parent)) and vars(package).get(child) is source:
+                    del vars(package)[child]
 
 
 @asynccontextmanager
 async def mcp_server(target: str):
     from reactivity.hmr import fs
-    from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, _loader
+    from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, ReactiveModule, _loader
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
 
     module, attr = target.rsplit(":", 1)
@@ -152,27 +165,41 @@ async def mcp_server(target: str):
         filters = getattr(fs, "_filters", [])
         filter_count = len(filters)
         reloader = AsyncReloader(".")
-        stack.callback(sys.meta_path.remove, sys.meta_path[0])  # AsyncReloader installs a finder but does not remove it.
+        stack.callback(sys.meta_path.remove, finder := sys.meta_path[0])  # AsyncReloader installs a finder but does not remove it.
         # hmr >= 0.7.3 also appends a filesystem filter that retains the finder.
         if len(filters) == filter_count + 1:
             stack.callback(filters.remove, filters[filter_count])
         reloader.error_filter.exclude_filenames.add(__file__)
 
+        # Reuse the target while letting Python bind the alias on its parent package.
+        find = finder.find_spec
+
+        def resolve(fullname, path, target=None):
+            spec = find(fullname, path, target)
+            if spec and spec.origin and (active := sys.modules.get(str(Path(spec.origin).resolve()))) and isinstance(active.__spec__, _FileSpec):
+                spec.loader = active.__spec__
+            return spec
+
+        finder.find_spec = resolve
         call_pre_reload_hooks()
         try:
             path = Path(module)
             if path.is_file():  # noqa: ASYNC240
                 # Match HMR's resolved path so aliases share one reactive module.
-                key = str(path.resolve())  # noqa: ASYNC240
-                if (source := sys.modules.get(key)) is None:
+                path = path.resolve()  # noqa: ASYNC240
+                key = str(path)
+                source = sys.modules.get(key) or ReactiveModule.instances.get(path)
+                if source is None or sys.modules.get(source.__name__) is not source:
                     sys.modules[key] = source = module_from_spec(_FileSpec(key, _loader, origin=key))
-                if isinstance(spec := source.__spec__, _FileSpec):
-                    spec.users += 1
-                    stack.callback(spec.release, source)
-                    if spec.users == 1:
-                        _loader.exec_module(source)
             else:
                 source = sys.modules.get(module) or import_module(module)
+
+            if isinstance(spec := source.__spec__, _FileSpec):
+                spec.users += 1
+                stack.callback(spec.release, source)
+                if spec.users == 1:
+                    spec.aliases = {spec.name}
+                    _loader.exec_module(source)
 
             tasks = await stack.enter_async_context(TaskGroup())
             pending = stack.enter_context(ExitStack())
