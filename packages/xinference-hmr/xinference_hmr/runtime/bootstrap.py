@@ -373,6 +373,15 @@ def _is_source_read_error(exc: OSError, load) -> bool:
     return False
 
 
+def _format_reload_error(exc: Exception) -> str:
+    # An exception's __str__ can depend on partially initialized module globals.
+    # A formatting failure would abort the request and requeue the broken edit.
+    try:
+        return f"{type(exc).__name__}: {exc}"
+    except Exception:
+        return type(exc).__name__
+
+
 class _ModuleSnapshot(NamedTuple):
     """Everything rollback must put back, captured before the first invalidation of a transaction.
 
@@ -567,7 +576,7 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
                     except Exception as exc:
                         if isinstance(exc, OSError) and _is_source_read_error(exc, load):
                             continue
-                        rejected.append({**record, "error": f"{type(exc).__name__}: {exc}"})
+                        rejected.append({**record, "error": _format_reload_error(exc)})
                     else:
                         # A successful reload supersedes any earlier rollback in this batch.
                         for reexecuted, _ in snapshots:
