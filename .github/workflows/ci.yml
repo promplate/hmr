@@ -52,6 +52,7 @@ jobs:
     strategy:
       matrix:
         dir:
+          - asgi-hmr
           - uvicorn-hmr
           - fastapi-reloader
           - hmr-daemon

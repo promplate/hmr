@@ -1,0 +1,25 @@
+[project]
+name = "asgi-hmr"
+version = "0.0.1"
+description = "ASGI application generations with shared lifespans and connection draining"
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [{ name = "Muspi Merol", email = "me@promplate.dev" }]
+license = "MIT"
+dependencies = [
+    "hmr~=0.7.6",
+    # The published HMR async task factory imports this directly.
+    "sniffio~=1.3",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+]
+
+[project.urls]
+Repository = "https://github.com/promplate/hmr/tree/HEAD/packages/asgi-hmr"
+
+[build-system]
+requires = ["pdm-backend"]
+build-backend = "pdm.backend"
