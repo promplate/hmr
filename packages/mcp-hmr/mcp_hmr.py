@@ -124,9 +124,14 @@ _imports: list[tuple[str, "_Target"]] = []
 _finders = set()
 
 
+def _computation(module):
+    # ReactiveModule.load is exposed only to callers inside reactivity.hmr.
+    return object.__getattribute__(module, "_ReactiveModule__load")
+
+
 def _dispose(module):
     # hmr 0.7.0 leaves failed loads dirty. Reading traceback locals can run the import again.
-    load = module._ReactiveModule__load  # noqa: SLF001
+    load = _computation(module)
     load.dirty = False
     load.dispose()
 
@@ -188,6 +193,23 @@ class _Target(Loader):
         self.spec = spec
         self.loader = spec.loader if source is None else None
 
+    def watch(self, module):
+        from reactivity.hmr.core import ReactiveModule
+
+        load = _computation(module)
+        recompute = load.recompute
+
+        def read():
+            # on_dispose looks up the executing module by path, even for lazy and shared files.
+            path = module._ReactiveModule__file.resolve()  # noqa: SLF001
+            if self.path != path and ReactiveModule.instances.get(self.path) is module:
+                del ReactiveModule.instances[self.path]
+            self.path = path
+            ReactiveModule.instances[path] = module
+            recompute()
+
+        load.recompute = read
+
     def create_module(self, spec):
         locations = spec.submodule_search_locations
         # The target or the destination of a symlink can change after find_spec().
@@ -204,6 +226,7 @@ class _Target(Loader):
         package_dir = locations[0] if locations else None
         assert self.loader is not None
         self.source = self.loader.create_module(spec)
+        self.watch(self.source)
         if locations is not None and package_dir:
             self.source.__path__[:] = locations[:] = [package_dir]
         # LazyLoader can load the reactive namespace without calling our exec_module.
@@ -291,6 +314,7 @@ def _load(module, rollback):
     if new:
         entry.previous = {key: sys.modules[key]} if key in sys.modules else {}
         sys.modules[key] = source
+        entry.watch(source)
         _loader.exec_module(source)
     return entry.source, entry
 
