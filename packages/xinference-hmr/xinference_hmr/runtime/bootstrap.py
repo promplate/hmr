@@ -560,13 +560,15 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
                         for name in forced_dependents_reexecuted:
                             if (reexecuted := by_name.get(name)) is not None:
                                 rolled_back.pop(reexecuted, None)
-                    except Exception as exc:
+                    except BaseException as exc:
                         # Target or forced dependent load failed: rollback all affected modules to their pre-transaction state.
                         _restore_module_state(module, snapshot)
                         rolled_back[module] = snapshot.dirty
                         for dependent, dep_snapshot in dependents_snapshots:
                             _restore_module_state(dependent, dep_snapshot)
                             rolled_back[dependent] = dep_snapshot.dirty
+                        if not isinstance(exc, Exception):
+                            raise
                         # The loader reads the source again. An unrelated I/O error in user code is still a rejection.
                         if isinstance(exc, OSError) and exc.filename == str(path):
                             continue
