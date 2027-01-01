@@ -1,6 +1,6 @@
 import sys
 from asyncio import TaskGroup, gather
-from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, nullcontext, suppress
 from importlib import import_module
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec, module_from_spec
@@ -137,9 +137,8 @@ async def mcp_server(target: str):
 
     def track_parents():
         # find_spec can load parent packages before mcp_server starts.
-        for mod in preloaded:
-            if module.startswith(mod.__name__ + "."):
-                _loader.exec_module(mod)
+        for mod in parents:
+            _loader.exec_module(mod)
 
     class Reloader(AsyncReloader):
         loaded = False
@@ -148,7 +147,7 @@ async def mcp_server(target: str):
             with self.error_filter:
                 if files:
                     # Pull changed dependencies without reimporting an unchanged parent inside the event loop.
-                    with HMR_CONTEXT.effect(track_parents), HMR_CONTEXT.batch():
+                    with HMR_CONTEXT.effect(track_parents) if parents else nullcontext(), HMR_CONTEXT.batch():
                         for path in files:
                             fs.notify(path)
                 if is_file and module not in sys.modules:
@@ -182,6 +181,7 @@ async def mcp_server(target: str):
         call_pre_reload_hooks()
         preloaded = set(ReactiveModule.instances.values())
         is_file = Path(module).is_file()  # noqa: ASYNC240
+        parents = [mod for mod in preloaded if not is_file and module.startswith(mod.__name__ + ".")]
         if not is_file and module not in sys.modules and find_spec(module) is None:
             raise ModuleNotFoundError(f"No module named {module!r}", name=module)
 
