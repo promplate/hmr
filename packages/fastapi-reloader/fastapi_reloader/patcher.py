@@ -78,9 +78,11 @@ def _wrap_asgi_app(app: ASGIApp):
             await app(scope, receive, send)
 
         async with LifespanManager(lifespan_app, inf, inf):
-            yield state
+            # Even an empty mapping makes Starlette require lifespan state support.
+            yield state or None
 
-    new_app = FastAPI(openapi_url=None, lifespan=lifespan)
+    # Starlette types lifespans as either always stateful or always stateless.
+    new_app = FastAPI(openapi_url=None, lifespan=lifespan)  # type: ignore[arg-type]
     new_app.include_router(reload_router)
     new_app.mount("/", app)
 

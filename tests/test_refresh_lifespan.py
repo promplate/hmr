@@ -11,6 +11,7 @@ from uvicorn.lifespan.on import LifespanOn
 
 
 async def get(app: ASGIApp, state: dict[str, object]):
+    """Call the ASGI app directly with a shallow copy of Uvicorn's lifespan state."""
     scope: Scope = {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.3"},
@@ -45,6 +46,21 @@ async def get(app: ASGIApp, state: dict[str, object]):
 
 
 class RefreshLifespanTests(IsolatedAsyncioTestCase):
+    async def test_stateless_app_without_lifespan_state_support(self):
+        app = patch_for_auto_reloading(FastAPI())
+        scope: Scope = {"type": "lifespan", "asgi": {"version": "3.0", "spec_version": "2.0"}}
+        events = iter(["lifespan.startup", "lifespan.shutdown"])
+        replies: list[str] = []
+
+        async def receive() -> Message:
+            return {"type": next(events)}
+
+        async def send(message: Message):
+            replies.append(message["type"])
+
+        await asyncio.wait_for(app(scope, receive, send), 5)
+        self.assertEqual(replies, ["lifespan.startup.complete", "lifespan.shutdown.complete"])
+
     async def test_request_state_is_a_shallow_copy(self):
         for mode in ("native", "middleware", "refresh"):
             with self.subTest(mode=mode):
