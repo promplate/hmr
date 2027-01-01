@@ -119,17 +119,24 @@ def _proxy():
     return base, replace
 
 
-class _FileSpec(ModuleSpec, Loader):
-    # Importing an active target by name must return the same module. HMR tracks one per path.
-    users = 0
-    aliases: set[str]
+class _AliasLoader(Loader):
+    # HMR tracks one module per path, whether loaded by name or by mcp_server.
+    def __init__(self, source):
+        self.source = source
+        self.spec = source.__spec__
 
     def create_module(self, spec):
-        self.aliases.add(spec.name)
-        return sys.modules[self.name]
+        if isinstance(self.spec, _FileSpec):
+            self.spec.aliases.add(spec.name)
+        return self.source
 
     def exec_module(self, module):
-        module.__spec__ = self  # importlib temporarily assigned the alias spec.
+        module.__spec__ = self.spec  # importlib temporarily assigned the alias spec.
+
+
+class _FileSpec(ModuleSpec):
+    users = 0
+    aliases: set[str]
 
     def release(self, source):
         self.users -= 1
@@ -174,10 +181,14 @@ async def mcp_server(target: str):
         # Reuse the target while letting Python bind the alias on its parent package.
         find = finder.find_spec
 
+        def loaded(path):
+            source = ReactiveModule.instances.get(path)
+            return source if source and sys.modules.get(source.__name__) is source else None
+
         def resolve(fullname, path, target=None):
             spec = find(fullname, path, target)
-            if spec and spec.origin and (active := sys.modules.get(str(Path(spec.origin).resolve()))) and isinstance(active.__spec__, _FileSpec):
-                spec.loader = active.__spec__
+            if spec and spec.origin and (active := loaded(Path(spec.origin).resolve())):
+                spec.loader = _AliasLoader(active)
             return spec
 
         finder.find_spec = resolve
@@ -187,9 +198,8 @@ async def mcp_server(target: str):
             if path.is_file():  # noqa: ASYNC240
                 # Match HMR's resolved path so aliases share one reactive module.
                 path = path.resolve()  # noqa: ASYNC240
-                key = str(path)
-                source = sys.modules.get(key) or ReactiveModule.instances.get(path)
-                if source is None or sys.modules.get(source.__name__) is not source:
+                if (source := loaded(path)) is None:
+                    key = str(path)
                     sys.modules[key] = source = module_from_spec(_FileSpec(key, _loader, origin=key))
             else:
                 source = sys.modules.get(module) or import_module(module)
