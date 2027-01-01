@@ -322,7 +322,7 @@ def _load(module, rollback):
 @asynccontextmanager
 async def mcp_server(target: str):
     from reactivity.hmr import fs
-    from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader
+    from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, ReactiveModule
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
 
     module, attr = target.rsplit(":", 1)
@@ -342,9 +342,14 @@ async def mcp_server(target: str):
         def on_changes(self, files):
             # One file can feed multiple packages. The module index keeps only the last one.
             call_pre_reload_hooks()
-            with self.error_filter, HMR_CONTEXT.batch():
+            with self.error_filter:
+                with HMR_CONTEXT.batch():
+                    for path in files:
+                        fs.notify(path)
+                # A dependency used only inside tools has no active effect to pull its updates.
                 for path in files:
-                    fs.notify(path)
+                    if (source := ReactiveModule.instances.get(path)) and (load := _computation(source)).dependencies:
+                        load()
             call_post_reload_hooks()
 
     async with AsyncExitStack() as stack:
