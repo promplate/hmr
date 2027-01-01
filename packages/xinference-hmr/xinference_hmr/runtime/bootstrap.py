@@ -16,6 +16,7 @@ import os
 import sys
 import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -92,11 +93,13 @@ def install_from_env() -> None:
         _INSTALLED = True
 
 
-def _start_watcher() -> None:
+def _start_watcher() -> Future[list[str]]:
     global _WATCH_STOP, _WATCH_THREAD
+    ready: Future[list[str]] = Future()
     _WATCH_STOP = threading.Event()
-    _WATCH_THREAD = threading.Thread(target=_watch, name="xinference-hmr-watch", daemon=True)
+    _WATCH_THREAD = threading.Thread(target=_watch, args=(ready,), name="xinference-hmr-watch", daemon=True)
     _WATCH_THREAD.start()
+    return ready
 
 
 def _digests_on_disk(manifest: Manifest) -> list[tuple[str, str, Path]]:
@@ -221,18 +224,20 @@ def _recover_watcher() -> dict[str, Any]:
                 return {"attempted": False, "recovered": False, "exhausted": True, "restarts": _WATCHER_RESTARTS, "missed": []}
             _WATCHER_RESTARTS += 1
             attempt = _WATCHER_RESTARTS
-        manifest = _MANIFEST
-        assert manifest is not None
         _stop_watcher()  # the dead thread may still be joinable; a stale `_WATCH_STOP` must not stop the new one
-        missed = _rescan_after_gap(manifest)
         with _STATE_LOCK:
             _WATCHER_FAILED = False  # cleared before the start: a thread that dies immediately sets it again
-        _start_watcher()
+        ready = _start_watcher()
+        try:
+            missed = ready.result(timeout=5)
+        except TimeoutError:
+            # The watcher still reconciles on its first tick, even if the filesystem is slow.
+            missed = []
         thread = _WATCH_THREAD
         alive = thread is not None and thread.is_alive()
         with _STATE_LOCK:
             failed_again = _WATCHER_FAILED
-        recovered = alive and not failed_again
+        recovered = ready.done() and alive and not failed_again
         event("watcher_recovery", attempt=attempt, budget=budget, recovered=recovered, missed=missed)
         return {"attempted": True, "recovered": recovered, "restarts": attempt, "missed": missed}
 
@@ -260,7 +265,7 @@ def _stop_watcher() -> None:
         thread.join(timeout=5)
 
 
-def _watch() -> None:
+def _watch(ready: Future[list[str]]) -> None:
     global _WATCHER_FAILED
     assert _MANIFEST is not None
     source_root = _MANIFEST.source_root
@@ -271,15 +276,23 @@ def _watch() -> None:
         for changes in watch(
             *sorted({path.parent for path in watch_paths}),
             recursive=False,
-            watch_filter=lambda _, raw: Path(raw) in watch_paths,
+            watch_filter=None,
             debounce=int(os.getenv("HMR_XINFERENCE_DEBOUNCE_MS", "300")),
             step=50,
+            rust_timeout=100,
+            yield_on_timeout=True,
             stop_event=_WATCH_STOP,
         ):
+            # watch() registers lazily. Its first yield (including a timeout) closes the gap
+            # between the previous observation and registration, even on an idle directory.
+            if not ready.done():
+                ready.set_result(_rescan_after_gap(_MANIFEST))
+            if not changes:
+                continue
             now = time.monotonic()
             observed: list[tuple[Path, str, str]] = []
             for change, raw in changes:
-                if change is Change.deleted:
+                if change is Change.deleted or Path(raw) not in watch_paths:
                     continue
                 path = Path(raw).resolve()
                 try:
@@ -304,6 +317,9 @@ def _watch() -> None:
         with _STATE_LOCK:
             _WATCHER_FAILED = True
         event("watcher_failed", error=f"{type(exc).__name__}: {exc}")
+    finally:
+        if not ready.done():
+            ready.set_result([])
 
 
 def _revision(path: Path) -> tuple[int, int, int] | None:
@@ -427,7 +443,7 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
     # edit went unobserved. `_recover_watcher` is a no-op when the watcher is healthy.
     recovery = _recover_watcher()
     with _STATE_LOCK:
-        watcher_failed = _WATCHER_FAILED
+        watcher_failed = _watcher_needs_recovery()
         restarts = _WATCHER_RESTARTS
 
     def result(*, hmr_available: bool = True, **extra: Any) -> dict[str, Any]:
@@ -586,7 +602,7 @@ def manifest_source_root() -> Path | None:
 def state() -> dict[str, Any]:
     with _STATE_LOCK:
         pending = list(_PENDING.values())
-        watcher_failed = _WATCHER_FAILED
+        watcher_failed = _watcher_needs_recovery()
         restarts = _WATCHER_RESTARTS
     thread = _WATCH_THREAD
     from .telemetry import snapshot
