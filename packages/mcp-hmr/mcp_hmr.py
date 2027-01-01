@@ -191,19 +191,25 @@ class _Target(Loader):
     def create_module(self, spec):
         record, spec.loader_state = spec.loader_state, None
         locations = spec.submodule_search_locations
-        if self.loader is not None:
-            # HMR derives __path__ from the origin, which can be a symlinked __init__.py.
-            package_dir = locations[0] if locations else None
-            self.source = self.loader.create_module(spec)
-            if locations is not None and package_dir:
-                self.source.__path__[:] = locations[:] = [package_dir]
-            # LazyLoader can load the reactive namespace without calling our exec_module.
-            if not isinstance(spec.loader, LazyLoader):
-                self.record = record
-                return self.source
-        elif locations is not None and not locations and spec.origin:
-            locations[:] = [str(Path(spec.origin).parent)]
-        record((spec.name, self))
+        # A saved spec may outlive the target it originally resolved to.
+        if alias := _target(self.path, spec.parent):
+            if locations is not None and not locations and spec.origin:
+                locations[:] = [str(Path(spec.origin).parent)]
+            self.spec, self.loader = alias.spec, None
+            record((spec.name, alias))
+            return alias.source
+
+        # HMR derives __path__ from the origin, which can be a symlinked __init__.py.
+        package_dir = locations[0] if locations else None
+        assert self.loader is not None
+        self.source = self.loader.create_module(spec)
+        if locations is not None and package_dir:
+            self.source.__path__[:] = locations[:] = [package_dir]
+        # LazyLoader can load the reactive namespace without calling our exec_module.
+        if isinstance(spec.loader, LazyLoader):
+            record((spec.name, self))
+        else:
+            self.record = record
         return self.source
 
     def exec_module(self, module):
@@ -345,7 +351,7 @@ async def mcp_server(target: str):
                     if spec.submodule_search_locations is not None:
                         spec.submodule_search_locations[:] = [str(file.parent.resolve())]
                     spec.origin = str(origin)
-                spec.loader = _target(origin, spec.parent) or _Target(origin, spec)
+                spec.loader = _Target(origin, spec)
                 # A spec found during startup may be loaded after we switch to the shared list.
                 spec.loader_state = record
             return spec
