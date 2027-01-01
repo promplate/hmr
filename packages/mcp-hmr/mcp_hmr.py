@@ -1,6 +1,6 @@
 import sys
 from asyncio import TaskGroup, gather
-from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, nullcontext
 from importlib import import_module
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec, module_from_spec
@@ -99,7 +99,6 @@ def _proxy():
 @asynccontextmanager
 async def mcp_server(target: str):
     from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, _loader
-    from reactivity.hmr.fs import fs_signals
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
 
     module, attr = target.rsplit(":", 1)
@@ -107,8 +106,9 @@ async def mcp_server(target: str):
     notify = _notifier(base_app)
 
     def refresh():
-        update(getattr(source or import_module(module), attr))
+        update(getattr(source, attr))
         reloader.loaded = True
+        reloader.error_filter = errors
         # SDK 1.x may validate a call against the last tools/list before it reaches the proxy.
         getattr(base_app._mcp_server, "_tool_cache", {}).clear()  # noqa: SLF001
         # Newer edits supersede all three notifications, even if a previous send is blocked.
@@ -119,35 +119,40 @@ async def mcp_server(target: str):
         loaded = False
 
         def on_changes(self, files: set[Path]):
-            # Limit retries to Python files and tracked inputs so log writes can't trigger a retry loop.
-            if self.loaded or not any(path.suffix == ".py" or ((signal := fs_signals.get(path)) and signal.subscribers) for path in files):
-                return super().on_changes(files)
-
-            # Python discards failed imports. Detach before invalidation so only the retry runs their code.
-            reload_app.dispose()
-            if origin := getattr(source, "__file__", None):
-                # File targets stay cached even if a dependency failed to import.
-                files = files | {Path(origin).resolve()}
-            super().on_changes(files)
-            with self.error_filter:
-                reload_app()
+            # A new Python file may supply a missing dependency of the entry module.
+            if not self.loaded and (origin := getattr(source, "__file__", None)) and any(path.suffix == ".py" for path in files):
+                files.add(Path(origin).resolve())
+            # If execution failed before we tracked the binding, pick it up on the first successful save.
+            previous = None if self.loaded else vars(source).get(attr)
+            with errors:
+                super().on_changes(files)
+                if not self.loaded and vars(source).get(attr) is not previous:
+                    reload_app()
 
     async with AsyncExitStack() as stack:
         reloader = Reloader(".")
         stack.callback(sys.meta_path.remove, sys.meta_path[0])  # AsyncReloader installs a finder but does not remove it.
-        reloader.error_filter.exclude_filenames.add(__file__)
+        # Until the first successful import, catch errors outside on_changes so a partial app cannot be published.
+        errors, reloader.error_filter = reloader.error_filter, nullcontext()  # type: ignore
+        errors.exclude_filenames.add(__file__)
         call_pre_reload_hooks()
         source = sys.modules.get(module)
         if source is None:
-            if Path(module).is_file():  # noqa: ASYNC240
-                sys.modules[module] = source = module_from_spec(ModuleSpec(module, _loader, origin=module))
-            elif find_spec(module) is None:
-                raise ModuleNotFoundError(f"No module named {module!r}", name=module)
+            is_file = Path(module).is_file()  # noqa: ASYNC240
+            spec = ModuleSpec(module, _loader, origin=module) if is_file else find_spec(module)
+            if spec and spec.loader is _loader and module not in sys.modules:
+                # Keep the reactive module and its disposal hooks even when the first import fails.
+                sys.modules[module] = source = module_from_spec(spec)
+                parent, _, child = module.rpartition(".")
+                if parent and not is_file:
+                    setattr(sys.modules[parent], child, source)
+            else:
+                source = import_module(module)
 
         tasks = await stack.enter_async_context(TaskGroup())
         pending = stack.enter_context(ExitStack())
         reload_app = stack.enter_context(HMR_CONTEXT.effect(refresh, call_immediately=False))
-        with reloader.error_filter:
+        with errors:
             reload_app()
         call_post_reload_hooks()
         tasks.create_task(reloader.start_watching())
