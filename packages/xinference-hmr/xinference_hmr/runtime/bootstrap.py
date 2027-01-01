@@ -273,6 +273,7 @@ def _watch(ready: Future[list[str]]) -> None:
         # Editors can replace a file on save. Watch its directory so the next save
         # still reaches us after the original inode disappears.
         watch_paths = {source_root / relative for relative in _MANIFEST.reactive_paths}
+        revisions = {path: _revision(path) for path in watch_paths}
         for changes in watch(
             *sorted({path.parent for path in watch_paths}),
             recursive=False,
@@ -287,14 +288,19 @@ def _watch(ready: Future[list[str]]) -> None:
             # between the previous observation and registration, even on an idle directory.
             if not ready.done():
                 ready.set_result(_rescan_after_gap(_MANIFEST))
-            if not changes:
-                continue
+            # Polling can miss consecutive saves within one second. Check metadata
+            # even on timeouts, but avoid hashing unchanged files on every tick.
+            notified = {Path(raw) for change, raw in changes if change is not Change.deleted}
             now = time.monotonic()
             observed: list[tuple[Path, str, str]] = []
-            for change, raw in changes:
-                if change is Change.deleted or Path(raw) not in watch_paths:
+            for watched in watch_paths:
+                revision = _revision(watched)
+                if revision == revisions[watched] and watched not in notified:
                     continue
-                path = Path(raw).resolve()
+                revisions[watched] = revision
+                if revision is None:
+                    continue
+                path = watched.resolve()
                 try:
                     rel = path.relative_to(source_root).as_posix()
                 except ValueError:
@@ -306,6 +312,8 @@ def _watch(ready: Future[list[str]]) -> None:
                 except (ScopeError, OSError):
                     continue
                 observed.append((path, rel, digest))
+            if not observed:
+                continue
             with _STATE_LOCK:
                 for path, rel, digest in observed:
                     if _FILE_DIGESTS.get(rel) == digest:
