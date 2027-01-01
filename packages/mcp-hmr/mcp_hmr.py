@@ -128,6 +128,13 @@ class _AliasLoader(Loader):
     def create_module(self, spec):
         if isinstance(self.spec, _FileSpec):
             self.spec.aliases.add(spec.name)
+        if spec.submodule_search_locations is not None and spec.origin:
+            spec.submodule_search_locations[:] = [str(Path(spec.origin).parent)]
+            # Python won't rebind cached children when recreating their parent.
+            for name, module in sys.modules.copy().items():
+                parent, _, child = name.rpartition(".")
+                if parent == spec.name and module is not None and child not in vars(self.source):
+                    setattr(self.source, child, module)
         return self.source
 
     def exec_module(self, module):
@@ -139,6 +146,8 @@ class _FileSpec(ModuleSpec):
     aliases: set[str]
 
     def release(self, source):
+        from reactivity.hmr.core import ReactiveModule
+
         self.users -= 1
         if not self.users:
             # The file watcher otherwise keeps the module alive through its subscriptions.
@@ -149,6 +158,9 @@ class _FileSpec(ModuleSpec):
                 parent, _, child = name.rpartition(".")
                 if (package := sys.modules.get(parent)) and vars(package).get(child) is source:
                     del vars(package)[child]
+                    if isinstance(package, ReactiveModule):
+                        # Clear the key without triggering a reimport during teardown.
+                        package._ReactiveModule__namespace_proxy._keys[child]._value = False  # type: ignore  # noqa: SLF001
 
 
 @asynccontextmanager
