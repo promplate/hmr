@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 from importlib import import_module
 from pathlib import Path
+from urllib.request import url2pathname
 
 
 class SourceRootError(RuntimeError):
@@ -79,7 +80,7 @@ def find_source_root_via_direct_url() -> Path | None:
         return None
     if not isinstance(url, str) or not url.startswith("file://"):
         return None  # a VCS or archive URL is not a directory we can watch
-    candidate = Path(url.removeprefix("file://"))
+    candidate = Path(url2pathname(url.removeprefix("file://")))
     if not candidate.is_dir():
         return None
     return _candidate_root(candidate / "xinference" / "__init__.py")

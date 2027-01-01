@@ -17,7 +17,6 @@ class -- exactly the outcome this package refuses to call HMR.
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 from dataclasses import dataclass
@@ -190,9 +189,9 @@ def write_manifest(manifest: Manifest, path: Path) -> Path:
 
 
 def syntax_preflight(path: Path) -> tuple[bool, str | None]:
-    """Never hand a half-written file to the loader: a SyntaxError there is unrecoverable."""
+    """Compile as the loader does. ast.parse alone accepts a top-level return."""
     try:
-        ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    except (OSError, SyntaxError, UnicodeError) as exc:
+        compile(path.read_text(encoding="utf-8"), str(path), "exec", dont_inherit=True)
+    except (OSError, SyntaxError, UnicodeError, ValueError) as exc:
         return False, f"{type(exc).__name__}: {exc}"
     return True, None

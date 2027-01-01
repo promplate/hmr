@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from importlib import import_module
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 SKIP_MARKER = "HMR_XINFERENCE_SKIP"  # set by a process that must not inherit injection
@@ -73,6 +74,11 @@ def chain_to_next_sitecustomize(shim_file: str) -> Path | None:
     target = next_sitecustomize(shim_file)
     if target is None:
         return None
-    code = compile(target.read_text(encoding="utf-8"), str(target), "exec")
-    exec(code, {"__file__": str(target), "__name__": "sitecustomize"})
+    spec = spec_from_file_location("sitecustomize", target)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load sitecustomize from {target}")
+    # Relative imports in a sitecustomize package need its real parent module.
+    module = module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
     return target

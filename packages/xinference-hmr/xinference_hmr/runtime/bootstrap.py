@@ -260,9 +260,13 @@ def _watch() -> None:
     assert _MANIFEST is not None
     source_root = _MANIFEST.source_root
     try:
-        watch_paths = [str(source_root / relative) for relative in sorted(_MANIFEST.reactive_paths)]
+        # Editors can replace a file on save. Watch its directory so the next save
+        # still reaches us after the original inode disappears.
+        watch_paths = {source_root / relative for relative in _MANIFEST.reactive_paths}
         for changes in watch(
-            *watch_paths,
+            *sorted({path.parent for path in watch_paths}),
+            recursive=False,
+            watch_filter=lambda _, raw: Path(raw) in watch_paths,
             debounce=int(os.getenv("HMR_XINFERENCE_DEBOUNCE_MS", "300")),
             step=50,
             stop_event=_WATCH_STOP,
@@ -360,6 +364,12 @@ def _restore_module_state(module, snapshot: _ModuleSnapshot) -> None:
     # `delattr` reaches `ModuleType.__delattr__`, which looks in the real dict and raises
     # `AttributeError` for a name that only exists in the namespace.
     proxy = module._ReactiveModule__namespace_proxy  # noqa: SLF001
+    # A deletion via globals() bypasses the proxy. Restore any missing backing
+    # entries before the proxy tries to read or delete them. New names get a
+    # placeholder so the loop below retracts their signals too.
+    for key in proxy:
+        if key not in namespace:
+            namespace[key] = snapshot.namespace.get(key)
     for key in [key for key in namespace if key not in snapshot.namespace and key != "_ReactiveModule__load"]:
         # A name the failed load bound that did not exist before it. Which mapping learned about it
         # decides how it comes back out. `__load` runs `exec(code, namespace, proxy)`: module-level
@@ -479,8 +489,8 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
                     for name in _MANIFEST.forced_dependents.get(rel, ()):
                         if dependent := by_name.get(name):
                             dependents_snapshots.append((dependent, _snapshot_module_state(dependent)))
-                    load.invalidate()
                     try:
+                        load.invalidate()
                         load()
                         dirty_dependents = sorted(_module_name(candidate) for candidate in path_map.values() if getattr(_load_handle(candidate), "dirty", False))
                         forced_dependents_reexecuted = []
