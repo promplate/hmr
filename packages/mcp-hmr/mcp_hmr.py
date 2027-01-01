@@ -252,12 +252,14 @@ class _Target(Loader):
 
 
 def _unwatch(finder):
+    global _imports
     sys.meta_path.remove(finder)
     _finders.remove(finder)
     if not _finders:
         for target in tuple(_targets):
             target.close()
         _clear_imports(_imports)
+        _imports = []
 
 
 def _load(module, rollback):
@@ -335,11 +337,10 @@ async def mcp_server(target: str):
         find = finder.find_spec
         imports = []
         owner = ref(finder)
-        shared = None
 
         def record(item):
-            # A shared target can still execute a saved spec after its first finder exits.
-            if owner() in _finders or (shared is not None and (live := shared()) is not None and live.users):
+            # Deferred imports belong to the shared dependencies until the last server exits.
+            if imports is _imports or owner() in _finders:
                 imports.append(item)
 
         def resolve(fullname, path, target=None):
@@ -373,7 +374,6 @@ async def mcp_server(target: str):
             if entry:
                 entry.acquire()
                 stack.callback(entry.release)
-                shared = ref(entry)
             # Cached imports bypass the finder, so all active servers share the same lifetime.
             _imports.extend(imports)
             imports = _imports
