@@ -121,8 +121,10 @@ async def mcp_server(target: str):
         def before_retry(self):
             # ReactiveModule has no __delattr__. Remove failed exports after user disposal, keeping HMR signals in sync.
             namespace = source._ReactiveModule__namespace_proxy  # noqa: SLF001
-            namespace.pop(attr, None)
-            namespace.pop("__getattr__", None)
+            for name in (attr, "__getattr__"):
+                namespace.pop(name, None)
+                # Global assignments bypass the proxy until execution completes.
+                vars(source).pop(name, None)
             self.waiting = False
 
         def load(self, files=()):
@@ -141,14 +143,16 @@ async def mcp_server(target: str):
                 reload_app.dispose()
                 on_dispose(self.before_retry, source.__file__)
                 self.waiting = True
-            call_post_reload_hooks()
 
         def on_changes(self, files: set[Path]):
             if self.loaded or not isinstance(source, ReactiveModule) or not source.__file__:
-                return super().on_changes(files)
+                super().on_changes(files)
+                return
             if any(path.suffix == ".py" or ((signal := fs.fs_signals.get(path)) and signal.subscribers) for path in files):
-                call_pre_reload_hooks()
-                self.load(files | {Path(source.__file__).resolve()})
+                with self.error_filter:
+                    call_pre_reload_hooks()
+                    self.load(files | {Path(source.__file__).resolve()})
+                    call_post_reload_hooks()
 
     async with AsyncExitStack() as stack:
         reloader = Reloader(".")
@@ -173,6 +177,7 @@ async def mcp_server(target: str):
         pending = stack.enter_context(ExitStack())
         reload_app = stack.enter_context(HMR_CONTEXT.effect(refresh, call_immediately=False))
         reloader.load()
+        call_post_reload_hooks()
         tasks.create_task(reloader.start_watching())
         stack.callback(reloader.stop_watching)
         yield base_app
