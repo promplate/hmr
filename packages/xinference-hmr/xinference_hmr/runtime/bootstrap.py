@@ -134,8 +134,8 @@ def _reset_digest_baseline(manifest: Manifest) -> None:
         _FILE_DIGESTS.update({relative: digest for relative, digest, _ in digests})
 
 
-def _rescan_after_gap(manifest: Manifest) -> list[str]:
-    """Queue every watched file whose content no longer matches the baseline.
+def _rescan_after_gap(manifest: Manifest) -> tuple[list[str], set[Path]]:
+    """Queue changed files and return both the missed edits and the paths successfully read.
 
     This is what makes a restart honest. While no watcher was running, nothing observed the
     filesystem, and an edit made in that window will never be announced again: the file is not
@@ -157,7 +157,7 @@ def _rescan_after_gap(manifest: Manifest) -> list[str]:
                 # `setdefault`: a record the watcher queued for this path is newer than this one.
                 _PENDING.setdefault(resolved, {"path": relative, "seen_at": now, "source": "rescan"})
                 missed.append(relative)
-    return missed
+    return missed, {path for _, _, path in digests}
 
 
 def _recovery_exhausted(*, watcher_failed: bool, restarts: int) -> bool:
@@ -287,7 +287,12 @@ def _watch(ready: Future[list[str]]) -> None:
             # watch() registers lazily. Its first yield (including a timeout) closes the gap
             # between the previous observation and registration, even on an idle directory.
             if not ready.done():
-                ready.set_result(_rescan_after_gap(_MANIFEST))
+                missed, scanned = _rescan_after_gap(_MANIFEST)
+                # An edit made before registration gets no event. Retry it on timeout
+                # if the rescan could stat the file but could not read its contents.
+                for path in watch_paths - scanned:
+                    revisions[path] = None
+                ready.set_result(missed)
             # Polling can miss consecutive saves within one second. Check metadata
             # even on timeouts, but avoid hashing unchanged files on every tick.
             notified = {Path(raw) for change, raw in changes if change is not Change.deleted}
@@ -309,6 +314,7 @@ def _watch(ready: Future[list[str]]) -> None:
                 try:
                     digest = sha256(path)
                 except (ScopeError, OSError):
+                    revisions[watched] = None
                     continue
                 # A transient read failure must leave this revision eligible for the next poll.
                 revisions[watched] = revision
