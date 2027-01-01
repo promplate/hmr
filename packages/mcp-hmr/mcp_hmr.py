@@ -120,6 +120,30 @@ def _proxy():
 
 
 _targets: dict[Path, "_Target"] = {}
+_imports: dict[str, ModuleSpec] = {}
+_finders = set()
+
+
+def _unload(name, spec):
+    from reactivity.hmr.core import ReactiveModule
+
+    source = sys.modules.get(name)
+    if source is None or source.__spec__ is not spec:
+        return
+    if name == spec.name:
+        source._ReactiveModule__load.dispose()  # noqa: SLF001
+    del sys.modules[name]
+    parent, _, child = name.rpartition(".")
+    if (package := sys.modules.get(parent)) and vars(package).get(child) is source:
+        del vars(package)[child]
+        if isinstance(package, ReactiveModule):
+            # Clearing the signal through normal deletion can reimport a file during teardown.
+            package._ReactiveModule__namespace_proxy._keys[child]._value = False  # type: ignore  # noqa: SLF001
+
+
+def _clear_imports(imports):
+    while imports:
+        _unload(*imports.popitem())
 
 
 class _Target(Loader):
@@ -137,11 +161,6 @@ class _Target(Loader):
         self.aliases.add(spec.name)
         if spec.submodule_search_locations is not None and spec.origin:
             spec.submodule_search_locations[:] = [str(Path(spec.origin).parent)]
-            # Python won't rebind cached children when recreating their parent.
-            for name, module in sys.modules.copy().items():
-                parent, _, child = name.rpartition(".")
-                if parent == spec.name and module is not None and child not in vars(self.source):
-                    setattr(self.source, child, module)
         return self.source
 
     def exec_module(self, module):
@@ -151,27 +170,22 @@ class _Target(Loader):
         self.users -= 1
         if not self.users and not self.aliases:
             self.close()
-        # Cached imports bypass the finder, so other servers may still depend on shared targets.
-        if not any(t.users for t in _targets.values()):
-            for target in tuple(_targets.values()):
-                target.close()
 
     def close(self):
-        from reactivity.hmr.core import ReactiveModule
-
         del _targets[self.path]
         if self.spec.name == str(self.path):
-            self.source._ReactiveModule__load.dispose()  # noqa: SLF001
             self.aliases.add(self.spec.name)
         for name in self.aliases:
-            if sys.modules.get(name) is self.source:
-                del sys.modules[name]
-            parent, _, child = name.rpartition(".")
-            if (package := sys.modules.get(parent)) and vars(package).get(child) is self.source:
-                del vars(package)[child]
-                if isinstance(package, ReactiveModule):
-                    # Clear the key without triggering a reimport during teardown.
-                    package._ReactiveModule__namespace_proxy._keys[child]._value = False  # type: ignore  # noqa: SLF001
+            _unload(name, self.spec)
+
+
+def _unwatch(finder):
+    sys.meta_path.remove(finder)
+    _finders.remove(finder)
+    if not _finders:
+        for target in tuple(_targets.values()):
+            target.close()
+        _clear_imports(_imports)
 
 
 def _load(module, stack):
@@ -187,7 +201,7 @@ def _load(module, stack):
     path = path.resolve()
     entry = _targets.get(path)
     # A running server may have imported this file before it became a target.
-    if source is None and entry is None and _targets and (live := ReactiveModule.instances.get(path)) and sys.modules.get(live.__name__) is live:
+    if source is None and (live := ReactiveModule.instances.get(path)) and _imports.get(live.__name__) is live.__spec__ and sys.modules.get(live.__name__) is live:
         source = live
     if new := entry is None and source is None:
         key = str(path)
@@ -228,7 +242,8 @@ async def mcp_server(target: str):
         filters = getattr(fs, "_filters", [])
         filter_count = len(filters)
         reloader = AsyncReloader(".")
-        stack.callback(sys.meta_path.remove, finder := sys.meta_path[0])  # AsyncReloader installs a finder but does not remove it.
+        _finders.add(finder := sys.meta_path[0])  # AsyncReloader leaves its finder installed on exit.
+        stack.callback(_unwatch, finder)
         # hmr >= 0.7.3 also appends a filesystem filter that retains the finder.
         if len(filters) == filter_count + 1:
             stack.callback(filters.remove, filters[filter_count])
@@ -236,6 +251,7 @@ async def mcp_server(target: str):
 
         # Reuse the target while letting Python bind the alias on its parent package.
         find = finder.find_spec
+        imports = {}
 
         def resolve(fullname, path, target=None):
             spec = find(fullname, path, target)
@@ -243,8 +259,10 @@ async def mcp_server(target: str):
                 origin = Path(spec.origin).resolve()
                 if active := _targets.get(origin):
                     spec.loader = active
-                elif fullname == module:  # Pin the target, but keep helpers' symlink-relative __file__.
-                    spec.origin = str(origin)
+                else:
+                    if fullname == module:  # Pin the target, but keep helpers' symlink-relative __file__.
+                        spec.origin = str(origin)
+                    imports[fullname] = spec
             return spec
 
         finder.find_spec = resolve
@@ -257,6 +275,13 @@ async def mcp_server(target: str):
             # Before hmr 0.7.4, effects run outside the reloader's error filter.
             reload_app()
             errors = reloader.error_filter
+        except BaseException:
+            _clear_imports(imports)
+            raise
+        else:
+            # Cached imports bypass the finder, so all active servers share the same lifetime.
+            _imports.update(imports)
+            imports = _imports
         finally:
             call_post_reload_hooks()
 
