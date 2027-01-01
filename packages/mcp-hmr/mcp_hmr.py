@@ -1,6 +1,6 @@
 import sys
 from asyncio import TaskGroup, gather
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, nullcontext
 from importlib import import_module
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec, module_from_spec
@@ -121,7 +121,7 @@ def _proxy():
 def mcp_server(target: str):
     module, attr = target.rsplit(":", 1)
 
-    from reactivity import async_effect, derived
+    from reactivity import derived, effect
     from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, _loader
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
 
@@ -145,12 +145,16 @@ def mcp_server(target: str):
 
     tg: TaskGroup = ...  # type: ignore
 
-    @async_effect(context=HMR_CONTEXT, call_immediately=False)
-    async def main():
-        update(get_app())
-        # Newer edits supersede all three notifications, even if a previous send is blocked.
-        pending.close()
-        pending.callback(tg.create_task(notify()).cancel)
+    # Startup errors should propagate. Earlier hmr versions run effects outside the reload filter.
+    errors = nullcontext()
+
+    @effect(context=HMR_CONTEXT, call_immediately=False)
+    def main():
+        with errors:
+            update(get_app())
+            # Newer edits supersede all three notifications, even if a previous send is blocked.
+            pending.close()
+            pending.callback(tg.create_task(notify()).cancel)
 
     class Reloader(AsyncReloader):
         def __init__(self):
@@ -158,9 +162,11 @@ def mcp_server(target: str):
             self.error_filter.exclude_filenames.add(__file__)
 
         async def __aenter__(self):
+            nonlocal errors
             call_pre_reload_hooks()
             try:
-                await main()
+                main()
+                errors = self.error_filter
             finally:
                 call_post_reload_hooks()
                 tg.create_task(self.start_watching())
