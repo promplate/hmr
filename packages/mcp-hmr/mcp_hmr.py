@@ -7,7 +7,7 @@ from importlib.machinery import ModuleSpec
 from importlib.util import LazyLoader, find_spec, module_from_spec
 from inspect import signature
 from pathlib import Path
-from weakref import WeakSet
+from weakref import WeakSet, ref
 
 __version__ = "0.0.3.5"
 
@@ -312,10 +312,12 @@ async def mcp_server(target: str):
         # Reuse the target while letting Python bind the alias on its parent package.
         find = finder.find_spec
         imports = []
+        owner = ref(finder)
+        shared = None
 
         def record(item):
-            # The host may execute a saved spec after its finder has been removed.
-            if finder in _finders:
+            # A shared target can still execute a saved spec after its first finder exits.
+            if owner() in _finders or (shared is not None and (live := shared()) is not None and live.users):
                 imports.append(item)
 
         def resolve(fullname, path, target=None):
@@ -349,6 +351,7 @@ async def mcp_server(target: str):
             if entry:
                 entry.acquire()
                 stack.callback(entry.release)
+                shared = ref(entry)
             # Cached imports bypass the finder, so all active servers share the same lifetime.
             _imports.extend(imports)
             imports = _imports
