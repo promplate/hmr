@@ -85,8 +85,11 @@ class _FileSpec(ModuleSpec):
 
     def release(self, source):
         self.users -= 1
-        if not self.users and sys.modules.get(self.name) is source:
-            del sys.modules[self.name]
+        if not self.users:
+            # The file watcher otherwise keeps the module alive through its subscriptions.
+            source._ReactiveModule__load.dispose()  # noqa: SLF001
+            if sys.modules.get(self.name) is source:
+                del sys.modules[self.name]
 
 
 @asynccontextmanager
@@ -119,7 +122,7 @@ async def mcp_server(target: str):
                 # Match HMR's resolved path so aliases share one reactive module.
                 key = str(path.resolve())  # noqa: ASYNC240
                 if (source := sys.modules.get(key)) is None:
-                    sys.modules[key] = source = module_from_spec(_FileSpec(key, _loader, origin=module))
+                    sys.modules[key] = source = module_from_spec(_FileSpec(key, _loader, origin=key))
                 if isinstance(spec := source.__spec__, _FileSpec):
                     spec.users += 1
                     stack.callback(spec.release, source)
