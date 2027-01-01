@@ -106,7 +106,16 @@ async def mcp_server(target: str):
     notify = _notifier(base_app)
 
     def refresh():
-        update(getattr(source, attr))
+        app = getattr(source, attr)
+        if reloader.loaded:
+            publish(app)
+        else:
+            # HMR flushes effects even when module execution raises. Wait for a successful load.
+            reloader.candidate = app
+
+    def publish(app):
+        update(app)
+        reloader.candidate = None
         reloader.loaded = True
         reloader.error_filter = errors
         # SDK 1.x may validate a call against the last tools/list before it reaches the proxy.
@@ -117,6 +126,7 @@ async def mcp_server(target: str):
 
     class Reloader(AsyncReloader):
         loaded = False
+        candidate = None
 
         def on_changes(self, files: set[Path]):
             # A new Python file may supply a missing dependency of the entry module.
@@ -125,9 +135,12 @@ async def mcp_server(target: str):
             # If execution failed before we tracked the binding, pick it up on the first successful save.
             previous = None if self.loaded else vars(source).get(attr)
             with errors:
+                self.candidate = None
                 super().on_changes(files)
-                if not self.loaded and vars(source).get(attr) is not previous:
+                if not self.loaded and self.candidate is None and vars(source).get(attr) is not previous:
                     reload_app()
+                if self.candidate is not None:
+                    publish(self.candidate)
 
     async with AsyncExitStack() as stack:
         reloader = Reloader(".")
@@ -154,6 +167,7 @@ async def mcp_server(target: str):
         reload_app = stack.enter_context(HMR_CONTEXT.effect(refresh, call_immediately=False))
         with errors:
             reload_app()
+            publish(reloader.candidate)
         call_post_reload_hooks()
         tasks.create_task(reloader.start_watching())
         stack.callback(reloader.stop_watching)
