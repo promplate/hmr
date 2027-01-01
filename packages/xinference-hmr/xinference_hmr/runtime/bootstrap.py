@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import atexit
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -23,7 +24,7 @@ from typing import Any, NamedTuple
 from watchfiles import Change, watch
 
 from . import telemetry
-from .scope import Manifest, ScopeError, build_manifest, load_manifest, sha256, syntax_preflight
+from .scope import TARGET, Manifest, ScopeError, build_manifest, load_manifest, sha256, syntax_preflight
 from .telemetry import active_scopes, event
 
 _INSTALL_LOCK = threading.Lock()
@@ -72,8 +73,12 @@ def install_from_env() -> None:
 
         include_paths = [str((source_root / relative).resolve()) for relative in manifest.reactive_paths]
 
-        from reactivity.hmr.core import patch_meta_path
+        from reactivity.hmr.core import get_path_module_map, patch_meta_path
 
+        # A finder cannot intercept an import that was already cached by sitecustomize.
+        cached = sys.modules.get(TARGET.removesuffix(".py").replace("/", "."))
+        if cached is not None and get_path_module_map().get(source_root / TARGET) is not cached:
+            raise ScopeError(f"{TARGET} was imported before HMR and is not reactive")
         patch_meta_path(includes=include_paths)
 
         event("hmr_installed", pid=os.getpid(), includes=include_paths, manifest_paths=list(manifest.reactive_paths))
