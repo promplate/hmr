@@ -135,20 +135,23 @@ async def mcp_server(target: str):
         if (pkg := sys.modules.get(parent)) and vars(pkg).get(child) is mod:
             getattr(pkg, "_ReactiveModule__namespace_proxy", vars(pkg)).pop(child)
 
-    def prepare(mod):
+    def prepare(mod, files, disposed):
         # find_spec preloads packages. Reset exports on disposal, keeping the module and its cached children bound.
         path = Path(mod.__file__).resolve()
 
+        # Dotted imports require every parent initializer to finish before the entry can run.
+        if path in files and not is_file and module.startswith(mod.__name__ + "."):
+            retry.add(path)
+
         def clear():
             retry.add(path)
+            disposed.add(path)
             namespace = mod._ReactiveModule__namespace_proxy  # noqa: SLF001
             namespace.update(vars(mod))
             for name in vars(mod).keys() - STATIC_ATTRS - {"__builtins__", "_ReactiveModule__load"}:
                 if sys.modules.get(f"{mod.__name__}.{name}", namespace) is not vars(mod)[name]:
                     del namespace[name]
 
-        if path in retry:  # A syntax error can skip disposal after a partially executed import.
-            clear()
         hooks = mod._ReactiveModule__hooks  # noqa: SLF001
         hooks.append(clear)
         return lambda: hooks.remove(clear) if clear in hooks else None
@@ -163,22 +166,25 @@ async def mcp_server(target: str):
         def load(self, before, files=()):
             with self.error_filter, ExitStack() as cleanup:
                 if files:
+                    disposed = set()
                     for mod in preloaded:
-                        cleanup.callback(prepare(mod))
+                        cleanup.callback(prepare(mod, files, disposed))
                     with HMR_CONTEXT.batch():
                         for path in files | retry:
                             fs.notify(path)
                     if preloaded:
                         with HMR_CONTEXT.effect(pull, call_immediately=False) as refresh_preloaded, HMR_CONTEXT.batch():
                             refresh_preloaded()
-                        retry.clear()
-                if is_file and module not in sys.modules:
-                    self.source = sys.modules[module] = module_from_spec(ModuleSpec(module, _loader, origin=module))
-                    _loader.exec_module(self.source)
-                else:
-                    self.source = sys.modules.get(module) or import_module(module)
-                reload_app()
-                self.loaded = True
+                        # HMR reports syntax errors without running disposal hooks. Keep those modules pending.
+                        retry.difference_update(disposed)
+                if not retry:
+                    if is_file and module not in sys.modules:
+                        self.source = sys.modules[module] = module_from_spec(ModuleSpec(module, _loader, origin=module))
+                        _loader.exec_module(self.source)
+                    else:
+                        self.source = sys.modules.get(module) or import_module(module)
+                    reload_app()
+                    self.loaded = True
             if not self.loaded:
                 # Python removes the failing import but keeps its dependencies. Only roll back modules created by this attempt.
                 reload_app.dispose()
