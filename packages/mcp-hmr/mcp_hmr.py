@@ -124,6 +124,13 @@ _imports: dict[str, "_Target"] = {}
 _finders = set()
 
 
+def _dispose(module):
+    # hmr 0.7.0 leaves failed loads dirty. Reading traceback locals can run the import again.
+    load = module._ReactiveModule__load  # noqa: SLF001
+    load.dirty = False
+    load.dispose()
+
+
 def _unload(name, entry):
     from reactivity.hmr.core import ReactiveModule
 
@@ -132,7 +139,7 @@ def _unload(name, entry):
         return
     # Failed imports and replacements can remove the original module before cleanup.
     if name == entry.spec.name:
-        source._ReactiveModule__load.dispose()  # noqa: SLF001
+        _dispose(source)
     if sys.modules.get(name) is not source:
         return
     del sys.modules[name]
@@ -178,7 +185,7 @@ class _Target(Loader):
             self.loader.exec_module(module)
         except BaseException:
             # A retry can replace this entry before the last server exits.
-            module._ReactiveModule__load.dispose()  # noqa: SLF001
+            _dispose(module)
             raise
 
     def acquire(self):
