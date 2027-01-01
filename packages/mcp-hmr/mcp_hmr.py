@@ -99,6 +99,7 @@ def _proxy():
 @asynccontextmanager
 async def mcp_server(target: str):
     from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, ReactiveModule, _loader
+    from reactivity.hmr.fs import fs_signals
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks, on_dispose
 
     module, attr = target.rsplit(":", 1)
@@ -138,9 +139,13 @@ async def mcp_server(target: str):
                 on_dispose(self.before_retry, source.__file__)
                 self.waiting = True
             with errors:
-                super().on_changes(files)
+                # A save can include both the entry and its dependencies. Reload the entry at most once.
+                entry = Path(source.__file__).resolve()
+                dependencies = files - {entry}
+                if dependencies.intersection(ReactiveModule.instances) or any((signal := fs_signals.get(path)) and signal.subscribers for path in dependencies):
+                    super().on_changes(dependencies)
                 # A newly created dependency may not have been tracked by the failed import.
-                if self.waiting and (entry := Path(source.__file__).resolve()) not in files and any(file.suffix == ".py" for file in files):
+                if self.waiting and (entry in files or any(path.suffix == ".py" for path in dependencies)):
                     super().on_changes({entry})
                 if not self.waiting and vars(source).get(attr) is not None:
                     reload_app()
