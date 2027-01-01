@@ -1,13 +1,14 @@
 import sys
 from asyncio import TaskGroup, gather
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, nullcontext
+from copy import copy
 from importlib import import_module
 from importlib.abc import Loader
 from importlib.machinery import ModuleSpec
 from importlib.util import LazyLoader, find_spec, module_from_spec
 from inspect import signature
 from pathlib import Path
-from weakref import WeakSet, ref
+from weakref import WeakKeyDictionary, WeakSet, ref
 
 __version__ = "0.0.3.5"
 
@@ -184,6 +185,7 @@ class _FileSpec(ModuleSpec):
 class _Target(Loader):
     # Only alias running targets. Ordinary imports can share a file but have different packages.
     users = 0
+    cached: bool | None = None
     previous: dict | None = None
 
     def __init__(self, path, spec, source, record):
@@ -192,6 +194,7 @@ class _Target(Loader):
         self.record = record
         self.spec = spec
         self.loader = spec.loader if source is None else None
+        self.aliases = WeakKeyDictionary()
 
     def watch(self, module):
         from reactivity.hmr.core import ReactiveModule
@@ -200,6 +203,9 @@ class _Target(Loader):
         recompute = load.recompute
 
         def read():
+            if self.cached is None:
+                # A plugin can run directly from a spec without ever entering sys.modules.
+                self.cached = sys.modules.get(self.spec.name) is module
             # on_dispose looks up the executing module by path, even for lazy and shared files.
             path = module._ReactiveModule__file.resolve()  # noqa: SLF001
             if self.path != path and ReactiveModule.instances.get(self.path) is module:
@@ -207,6 +213,9 @@ class _Target(Loader):
             self.path = path
             ReactiveModule.instances[path] = module
             recompute()
+            if self.record is not None:
+                self.record((self.spec.name, self))
+                self.record = None
 
         load.recompute = read
 
@@ -218,38 +227,37 @@ class _Target(Loader):
         if alias := _target(self.path, spec.parent):
             if locations is not None and not locations:
                 locations[:] = [str(Path(spec.origin).parent)]
-            self.spec, self.loader = alias.spec, None
+            self.aliases[alias.source] = alias.spec
             self.record((spec.name, alias))
             return alias.source
 
         # HMR derives __path__ from the origin, which can be a symlinked __init__.py.
         package_dir = locations[0] if locations else None
         assert self.loader is not None
-        self.source = self.loader.create_module(spec)
-        self.watch(self.source)
+        # A saved spec can create multiple modules. Keep each import's path and subscriptions separate.
+        entry = copy(self)
+        entry.source = self.loader.create_module(spec)
+        entry.watch(entry.source)
         if locations is not None and package_dir:
-            self.source.__path__[:] = locations[:] = [package_dir]
+            entry.source.__path__[:] = locations[:] = [package_dir]
         # LazyLoader can load the reactive namespace without calling our exec_module.
-        self.lazy = isinstance(spec.loader, LazyLoader)
-        if self.lazy:
-            self.record((spec.name, self))
-        return self.source
+        if isinstance(spec.loader, LazyLoader):
+            self.record((spec.name, entry))
+            entry.record = None
+        return entry.source
 
     def exec_module(self, module):
-        if self.loader is None:
-            module.__spec__ = self.spec  # importlib temporarily assigned the alias spec.
+        if (original := self.aliases.pop(module, None)) is not None:
+            module.__spec__ = original  # importlib temporarily assigned the alias spec.
             return
 
+        assert self.loader is not None
         try:
             self.loader.exec_module(module)
         except BaseException:
             # A retry can replace this entry before the last server exits.
             _dispose(module)
             raise
-        # A failed import can be retried with the same spec.
-        self.spec.loader = self.loader
-        if not self.lazy:
-            self.record((self.spec.name, self))
 
     def acquire(self):
         # Changing a helper's __file__ before successful startup can redirect a running tool.
@@ -322,7 +330,7 @@ def _load(module, rollback):
 @asynccontextmanager
 async def mcp_server(target: str):
     from reactivity.hmr import fs
-    from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, ReactiveModule
+    from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
 
     module, attr = target.rsplit(":", 1)
@@ -347,8 +355,11 @@ async def mcp_server(target: str):
                     for path in files:
                         fs.notify(path)
                 # A dependency used only inside tools has no active effect to pull its updates.
-                for path in files:
-                    if (source := ReactiveModule.instances.get(path)) and (load := _computation(source)).dependencies:
+                # Several imports can share a path, and a host may have replaced one of them.
+                for name, entry in tuple(_imports):
+                    if entry.path not in files or (entry.cached and sys.modules.get(name) is not entry.source):
+                        continue
+                    if (load := _computation(entry.source)).dependencies:
                         load()
             call_post_reload_hooks()
 
