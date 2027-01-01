@@ -99,6 +99,7 @@ def _proxy():
 @asynccontextmanager
 async def mcp_server(target: str):
     from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, _loader
+    from reactivity.hmr.fs import fs_signals
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
 
     module, attr = target.rsplit(":", 1)
@@ -117,12 +118,19 @@ async def mcp_server(target: str):
     class Reloader(AsyncReloader):
         loaded = False
 
-        def on_changes(self, files):
+        def on_changes(self, files: set[Path]):
+            # Limit retries to Python files and tracked inputs so log writes can't trigger a retry loop.
+            if self.loaded or not any(path.suffix == ".py" or ((signal := fs_signals.get(path)) and signal.subscribers) for path in files):
+                return super().on_changes(files)
+
+            # Python discards failed imports. Detach before invalidation so only the retry runs their code.
+            reload_app.dispose()
+            if origin := getattr(source, "__file__", None):
+                # File targets stay cached even if a dependency failed to import.
+                files = files | {Path(origin).resolve()}
             super().on_changes(files)
-            # If the first import failed before reading the attribute, there is no binding to watch yet.
-            if not self.loaded:
-                with self.error_filter:
-                    reload_app()
+            with self.error_filter:
+                reload_app()
 
     async with AsyncExitStack() as stack:
         reloader = Reloader(".")
