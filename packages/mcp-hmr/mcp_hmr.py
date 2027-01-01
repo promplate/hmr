@@ -14,6 +14,10 @@ __all__ = "mcp_server", "run_with_hmr"
 
 
 def _notifier(app):
+    from logging import getLogger
+
+    from anyio import BrokenResourceError, ClosedResourceError
+
     server = app._mcp_server  # noqa: SLF001
     if not hasattr(app, "notify_tools_changed"):  # FastMCP < 4.2.5
         # Older stdio runners override FastMCP's defaults to advertise only tool changes.
@@ -34,21 +38,29 @@ def _notifier(app):
 
         server.add_notification_handler("notifications/initialized", NotificationParams, initialized)
     else:
+        from mcp.types import InitializedNotification
+
         handle = server._handle_message  # noqa: SLF001
 
         async def track(message, session, *args, **kwargs):
-            connections.add(session)
-            return await handle(message, session, *args, **kwargs)
+            result = await handle(message, session, *args, **kwargs)
+            if isinstance(getattr(message, "root", None), InitializedNotification):
+                connections.add(session)
+            return result
 
         server._handle_message = track  # noqa: SLF001
 
     async def send(connection):
-        await connection.send_tool_list_changed()
-        await connection.send_resource_list_changed()
-        await connection.send_prompt_list_changed()
+        for send_change in (connection.send_tool_list_changed, connection.send_resource_list_changed, connection.send_prompt_list_changed):
+            try:
+                await send_change()
+            except (BrokenResourceError, ClosedResourceError):
+                return
+            except Exception:
+                getLogger(__name__).exception("MCP notification failed in %s", send_change.__name__)
 
     async def notify():
-        await gather(*(send(c) for c in connections), return_exceptions=True)
+        await gather(*(send(c) for c in connections))
 
     return notify
 
