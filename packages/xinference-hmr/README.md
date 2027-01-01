@@ -91,7 +91,7 @@ failure terminal).
 
 ## Evidence
 
-`examples/xinference-cpu-hmr` runs the real check on the official `xprobe/xinference:latest-cpu`
+[The CPU example](https://github.com/promplate/hmr/tree/c8000ecb29016c8a503a981dd2a07db534e926f0/examples/xinference-cpu-hmr) runs the check on the official `xprobe/xinference:v3.4.0-cpu`
 image: a tiny Transformers model launched into a real `ModelActor`, a baseline
 OpenAI-compatible completion, one `print` inserted into the target function, then the next
 completion. It asserts that the marker appears from the sub-pool PID that owns the model,
