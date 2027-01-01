@@ -129,6 +129,7 @@ class _FileSpec(ModuleSpec):
 
 @asynccontextmanager
 async def mcp_server(target: str):
+    from reactivity.hmr import fs
     from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, _loader
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
 
@@ -144,8 +145,13 @@ async def mcp_server(target: str):
             pending.callback(tasks.create_task(notify()).cancel)
 
     async with AsyncExitStack() as stack:
+        filters = getattr(fs, "_filters", [])
+        filter_count = len(filters)
         reloader = AsyncReloader(".")
         stack.callback(sys.meta_path.remove, sys.meta_path[0])  # AsyncReloader installs a finder but does not remove it.
+        # hmr >= 0.7.3 also appends a filesystem filter that retains the finder.
+        if len(filters) == filter_count + 1:
+            stack.callback(filters.remove, filters[filter_count])
         reloader.error_filter.exclude_filenames.add(__file__)
 
         call_pre_reload_hooks()
