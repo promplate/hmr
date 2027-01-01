@@ -191,9 +191,11 @@ class _Target(Loader):
     def create_module(self, spec):
         record, spec.loader_state = spec.loader_state, None
         locations = spec.submodule_search_locations
-        # A saved spec may outlive the target it originally resolved to.
+        # The target or the destination of a symlink can change after find_spec().
+        assert spec.origin is not None
+        self.path = Path(spec.origin).resolve()
         if alias := _target(self.path, spec.parent):
-            if locations is not None and not locations and spec.origin:
+            if locations is not None and not locations:
                 locations[:] = [str(Path(spec.origin).parent)]
             self.spec, self.loader = alias.spec, None
             record((spec.name, alias))
@@ -347,12 +349,11 @@ async def mcp_server(target: str):
             spec = find(fullname, path, target)
             if spec and spec.origin:
                 file = Path(spec.origin)
-                origin = file.resolve()
                 if fullname == module:
                     if spec.submodule_search_locations is not None:
                         spec.submodule_search_locations[:] = [str(file.parent.resolve())]
-                    spec.origin = str(origin)
-                spec.loader = _Target(origin, spec)
+                    spec.origin = str(file.resolve())
+                spec.loader = _Target(file, spec)
                 # A spec found during startup may be loaded after we switch to the shared list.
                 spec.loader_state = record
             return spec
