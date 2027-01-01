@@ -196,6 +196,6 @@ def syntax_preflight(path: Path) -> tuple[bool, str | None]:
     """Compile as the loader does. ast.parse alone accepts a top-level return."""
     try:
         compile(path.read_text(encoding="utf-8"), str(path), "exec", dont_inherit=True)
-    except (OSError, SyntaxError, UnicodeError, ValueError) as exc:
+    except (SyntaxError, UnicodeError, ValueError) as exc:
         return False, f"{type(exc).__name__}: {exc}"
     return True, None

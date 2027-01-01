@@ -513,7 +513,10 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
                         settled.add(path)
                         continue
                     if path.suffix == ".py":
-                        ok, error = syntax_preflight(path)
+                        try:
+                            ok, error = syntax_preflight(path)
+                        except OSError:
+                            continue
                         if not ok:
                             rejected.append({**record, "error": error})
                             settled.add(path)
@@ -564,20 +567,11 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
                         for dependent, dep_snapshot in dependents_snapshots:
                             _restore_module_state(dependent, dep_snapshot)
                             rolled_back[dependent] = dep_snapshot.dirty
+                        # The loader reads the source again. An unrelated I/O error in user code is still a rejection.
+                        if isinstance(exc, OSError) and exc.filename == str(path):
+                            continue
                         rejected.append({**record, "error": f"{type(exc).__name__}: {exc}"})
                         settled.add(path)
-        except BaseException:
-            # A raising pre-hook aborts before any item is looked at, and these items were already
-            # drained out of `_PENDING`. Nothing on disk will re-announce them -- the file is not
-            # touched again and no new watcher event fires -- so an undecided item must go back on
-            # the queue or the edit is lost for the lifetime of the process.
-            with _STATE_LOCK:
-                for path, record in items:
-                    if path not in settled:
-                        # `setdefault`: a watcher record queued since the drain describes the file
-                        # as it is now, and must not be replaced by this older one.
-                        _PENDING.setdefault(path, record)
-            raise
         finally:
             # The batch flush re-marks subscribers of reverted names dirty. A module rolled back to
             # a good state but left dirty will re-execute the still-broken file on the next attribute
@@ -588,7 +582,11 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
             # even if it reverts before the watcher debounces or the candidate was rejected.
             with _STATE_LOCK:
                 for path, record in items:
-                    if path not in settled or path in _PENDING:
+                    if path in _PENDING:
+                        continue
+                    if path not in settled:
+                        # A failed pre-hook or source read won't trigger another watcher event.
+                        _PENDING[path] = record
                         continue
                     try:
                         digest = sha256(path)
@@ -605,7 +603,7 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
         event("published", **item)
     for item in rejected:
         event("rejected", **item)
-    return result(deferred=False, published=published, rejected=rejected)
+    return result(deferred=len(settled) < len(items), published=published, rejected=rejected)
 
 
 def manifest_source_root() -> Path | None:
