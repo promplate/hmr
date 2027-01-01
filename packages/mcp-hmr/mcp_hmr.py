@@ -1,6 +1,6 @@
 import sys
 from asyncio import TaskGroup, gather
-from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, nullcontext, suppress
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, suppress
 from importlib import import_module
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec, module_from_spec
@@ -135,21 +135,20 @@ async def mcp_server(target: str):
         if (pkg := sys.modules.get(parent)) and vars(pkg).get(child) is mod:
             getattr(pkg, "_ReactiveModule__namespace_proxy", vars(pkg)).pop(child)
 
-    def track_parents():
-        # find_spec can load parent packages before mcp_server starts.
-        for mod in parents:
-            _loader.exec_module(mod)
+    def related(nodes, edge):
+        seen = set()
+        while nodes:
+            node = nodes.pop()
+            if node not in seen:
+                seen.add(node)
+                nodes.extend(getattr(node, edge, ()))
+        return seen
 
     class Reloader(AsyncReloader):
         loaded = False
 
-        def load(self, before, files=()):
+        def load(self, before):
             with self.error_filter:
-                if files:
-                    # Pull changed dependencies without reimporting an unchanged parent inside the event loop.
-                    with HMR_CONTEXT.effect(track_parents) if parents else nullcontext(), HMR_CONTEXT.batch():
-                        for path in files:
-                            fs.notify(path)
                 if is_file and module not in sys.modules:
                     self.source = sys.modules[module] = module_from_spec(ModuleSpec(module, _loader, origin=module))
                     _loader.exec_module(self.source)
@@ -172,7 +171,15 @@ async def mcp_server(target: str):
                 with self.error_filter:
                     call_pre_reload_hooks()
                     failed.close()
-                    self.load(set(ReactiveModule.instances.values()), files)
+                    if parent_deps:
+                        affected = parent_deps & related([fs.fs_signals[path] for path in files], "subscribers")
+                        for path, mod in list(ReactiveModule.instances.items()):
+                            if mod._ReactiveModule__load in affected:  # noqa: SLF001
+                                discard(path, mod)
+                    with HMR_CONTEXT.batch():
+                        for path in files:
+                            fs.notify(path)
+                    self.load(set(ReactiveModule.instances.values()))
 
     async with AsyncExitStack() as stack:
         reloader = Reloader(".")
@@ -181,7 +188,6 @@ async def mcp_server(target: str):
         call_pre_reload_hooks()
         preloaded = set(ReactiveModule.instances.values())
         is_file = Path(module).is_file()  # noqa: ASYNC240
-        parents = [mod for mod in preloaded if not is_file and module.startswith(mod.__name__ + ".")]
         if not is_file and module not in sys.modules and find_spec(module) is None:
             raise ModuleNotFoundError(f"No module named {module!r}", name=module)
 
@@ -190,6 +196,10 @@ async def mcp_server(target: str):
         pending = stack.enter_context(ExitStack())
         reload_app = stack.enter_context(HMR_CONTEXT.effect(refresh, call_immediately=False))
         reloader.load(preloaded)
+        if not reloader.loaded:
+            # find_spec can preload parent packages. Reimport only the dependencies affected by a save to drop deleted names.
+            parents = [mod._ReactiveModule__load for mod in preloaded if not is_file and module.startswith(mod.__name__ + ".")]  # noqa: SLF001
+            parent_deps = related(parents, "dependencies")
         tasks.create_task(reloader.start_watching())
         stack.callback(reloader.stop_watching)
         yield base_app
