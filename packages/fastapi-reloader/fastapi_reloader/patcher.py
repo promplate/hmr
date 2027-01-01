@@ -13,7 +13,7 @@ from fastapi.responses import StreamingResponse
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.types import ASGIApp
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .core import reload_router
 
@@ -71,8 +71,14 @@ html_injection_middleware = UniversalMiddleware(lambda app: BaseHTTPMiddleware(a
 def _wrap_asgi_app(app: ASGIApp):
     @asynccontextmanager
     async def lifespan(_):
-        async with LifespanManager(app, inf, inf):
-            yield
+        state: dict[str, object] = {}
+
+        async def lifespan_app(scope: Scope, receive: Receive, send: Send):
+            scope["state"] = state
+            await app(scope, receive, send)
+
+        async with LifespanManager(lifespan_app, inf, inf):
+            yield state
 
     new_app = FastAPI(openapi_url=None, lifespan=lifespan)
     new_app.include_router(reload_router)
