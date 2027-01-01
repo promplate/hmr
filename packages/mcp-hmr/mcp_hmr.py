@@ -199,8 +199,12 @@ async def mcp_server(target: str):
 
         def resolve(fullname, path, target=None):
             spec = find(fullname, path, target)
-            if spec and spec.origin and (active := loaded(Path(spec.origin).resolve())):
-                spec.loader = _AliasLoader(active)
+            if spec and spec.origin:
+                origin = Path(spec.origin).resolve()
+                if active := loaded(origin):
+                    spec.loader = _AliasLoader(active)
+                elif fullname == module:  # Pin the target, but keep helpers' symlink-relative __file__.
+                    spec.origin = str(origin)
             return spec
 
         finder.find_spec = resolve
