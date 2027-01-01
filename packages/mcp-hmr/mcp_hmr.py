@@ -1,6 +1,5 @@
 import sys
-from argparse import SUPPRESS, ArgumentParser
-from asyncio import TaskGroup, gather, run
+from asyncio import TaskGroup, gather
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, suppress
 from importlib import import_module
@@ -9,13 +8,13 @@ from importlib.util import find_spec, module_from_spec
 from inspect import signature
 from pathlib import Path
 from traceback import print_exc
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 from weakref import WeakSet
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
 
-__version__ = "0.0.4"
+__version__ = "0.0.3.5"
 
 __all__ = "mcp_server", "run_with_hmr"
 
@@ -163,67 +162,91 @@ async def mcp_server(target: str) -> AsyncIterator["FastMCP"]:
         yield base
 
 
-async def run_with_hmr(target: str, log_level: str | None = None, transport: Literal["stdio", "http", "sse", "streamable-http"] = "stdio", **kwargs):
+async def run_with_hmr(target: str, log_level: str | None = None, transport="stdio", **kwargs):
     async with mcp_server(target) as mcp:
-        if transport == "stdio":
-            kwargs["show_banner"] = False
-        # FastMCP 2.12 lacks log_level on stdio and json_response on HTTP.
-        params = signature(mcp.run_stdio_async if transport == "stdio" else mcp.run_http_async).parameters
-        if "log_level" in params:
-            kwargs["log_level"] = log_level
-        if "json_response" not in params:
-            kwargs.pop("json_response", None)
-        await mcp.run_async(transport, **kwargs)
+        match transport:
+            case "stdio":
+                # FastMCP 2.12 lacks log_level on stdio and json_response on HTTP.
+                options = {"log_level": log_level} if "log_level" in signature(mcp.run_stdio_async).parameters else {}
+                await mcp.run_stdio_async(show_banner=False, **options)
+            case "http" | "streamable-http":
+                if "json_response" not in signature(mcp.run_http_async).parameters:
+                    kwargs.pop("json_response", None)
+                await mcp.run_http_async(log_level=log_level, **kwargs)
+            case "sse":
+                # for older FastMCP versions
+                if hasattr(mcp, "run_sse_async"):
+                    await mcp.run_sse_async(log_level=log_level, **kwargs)  # type: ignore
+                else:
+                    await mcp.run_http_async(transport="sse", log_level=log_level, **kwargs)
+            case _:
+                await mcp.run_async(transport, log_level=log_level, **kwargs)  # type: ignore
 
 
 def cli(argv: list[str] = sys.argv[1:]):
+    from argparse import SUPPRESS, ArgumentParser
+
     parser = ArgumentParser("mcp-hmr", description="Hot Reloading for MCP Servers • Automatically reload on code changes")
     if sys.version_info >= (3, 14):
         parser.suggest_on_error = True
-    parser.add_argument("target", help="The import path of the server instance. Supports module:attr and path:attr")
+    parser.add_argument("target", help="The import path of the FastMCP instance. Supports module:attr and path:attr")
     parser.add_argument("-t", "--transport", choices=["stdio", "http", "sse", "streamable-http"], default="stdio", help="Transport protocol to use (default: stdio)")
     parser.add_argument("-l", "--log-level", choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"], type=str.upper, default=None)
     parser.add_argument("--host", default="localhost", help="Host to bind to for http/sse transports (default: localhost)")
     parser.add_argument("--port", type=int, default=None, help="Port to bind to for http/sse transports (default: 8000)")
     parser.add_argument("--path", default=None, help="Route path for the server (default: /mcp for http, /sse for sse)")
-    parser.add_argument("--stateless", action="store_true", help="Use stateless HTTP and JSON responses when supported")
-    parser.add_argument("--no-cors", action="store_true", help="Disable permissive CORS on the FastMCP HTTP runner")
+    parser.add_argument("--stateless", action="store_true", help="Shortcut for `stateless_http=True` and `json_response=True`")
+    parser.add_argument("--no-cors", action="store_true", help="Disable CORS (the default is to enable CORS for all origins)")
     parser.add_argument("--version", action="version", version=f"mcp-hmr {__version__}", help=SUPPRESS)
 
     if not argv:
-        return parser.print_help()
+        parser.print_help()
+        return
+
     args = parser.parse_args(argv)
-    module, _, attr = args.target.rpartition(":")
-    if not module or not attr:
-        parser.exit(1, f"Expected 'module:attr' or 'path:attr', got '{args.target}'.")
 
-    http = args.transport in ("http", "streamable-http")
-    if not http and (args.stateless or args.no_cors):
-        parser.exit(1, "--stateless and --no-cors require the http transport.")
+    target: str = args.target
 
-    kwargs = {}
-    if args.transport != "stdio":
-        # A small positive timeout avoids spurious cancellation errors on idle shutdown.
-        kwargs.update(host=args.host, port=args.port, path=args.path, uvicorn_config={"timeout_graceful_shutdown": 1e-100})
-    if args.stateless:
-        kwargs.update(stateless_http=True, json_response=True)
-    if http and not args.no_cors:
+    if ":" not in target[1:-1]:
+        parser.exit(1, f"The target argument must be in the format 'module:attr' (e.g. 'main:app') or 'path:attr' (e.g. './path/to/main.py:app'). Got: '{target}'")
+
+    kwargs = args.__dict__
+
+    if kwargs.pop("stateless"):
+        if args.transport != "http":
+            parser.exit(1, "--stateless can only be used with the http transport.")
+        args.json_response = True
+        args.stateless_http = True
+
+    if kwargs.pop("no_cors"):
+        if args.transport != "http":
+            parser.exit(1, "--no-cors can only be used with the http transport.")
+    elif args.transport == "http":
         from starlette.middleware import Middleware, cors
 
-        kwargs["middleware"] = [Middleware(cors.CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"], expose_headers=["*"])]
+        args.middleware = [Middleware(cors.CORSMiddleware, allow_origins="*", allow_methods="*", allow_headers="*", expose_headers="*")]
+
+    if args.transport != "stdio":
+        args.uvicorn_config = {"timeout_graceful_shutdown": 1e-100}  # align with upstream behavior but prevent error messages when no clients are connected
+
+    from asyncio import run
 
     if (cwd := str(Path.cwd())) not in sys.path:
         sys.path.append(cwd)
-    if (file := Path(module)).is_file():
-        sys.path.insert(0, str(file.parent))
 
-    try:
-        run(run_with_hmr(args.target, args.log_level, args.transport, **kwargs))
-    except ModuleNotFoundError as e:
-        # Importing a dotted target also runs its parents. Surface their missing dependencies verbatim.
-        if e.name is None or (module != e.name and not module.startswith(f"{e.name}.")):
-            raise
-        parser.exit(1, f"The target '{module}' not found. Please provide a valid module name or a file path.")
+    if (file := Path(module_or_path := target[: target.rindex(":")])).is_file():
+        sys.path.insert(0, str(file.parent))
+    else:
+        if "." in module_or_path:  # find_spec may cause implicit imports of parent packages
+            from reactivity.hmr.core import patch_meta_path
+
+            patch_meta_path()
+
+        if find_spec(module_or_path) is None:
+            parser.exit(1, f"The target '{module_or_path}' not found. Please provide a valid module name or a file path.")
+
+    try:  # noqa: SIM105
+        run(run_with_hmr(**kwargs))
     except KeyboardInterrupt:
         pass
 
