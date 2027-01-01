@@ -120,7 +120,7 @@ def _proxy():
 
 
 _targets: dict[Path, "_Target"] = {}
-_imports: dict[str, "_Target"] = {}
+_imports: list[tuple[str, "_Target"]] = []
 _finders = set()
 
 
@@ -129,6 +129,10 @@ def _dispose(module):
     load = module._ReactiveModule__load  # noqa: SLF001
     load.dirty = False
     load.dispose()
+
+
+def _import_of(source):
+    return next((entry for _, entry in reversed(_imports) if entry.loader is not None and entry.source is source), None)
 
 
 def _unload(name, entry):
@@ -154,7 +158,7 @@ def _unload(name, entry):
 
 def _clear_imports(imports):
     while imports:
-        _unload(*imports.popitem())
+        _unload(*imports.pop())
 
 
 class _Target(Loader):
@@ -172,8 +176,11 @@ class _Target(Loader):
         if self.loader is not None:
             # Capture the actual module before its code can replace sys.modules[name].
             self.source = self.loader.create_module(spec)
-        elif spec.submodule_search_locations is not None and spec.origin:
-            spec.submodule_search_locations[:] = [str(Path(spec.origin).parent)]
+        else:
+            spec.loader_state.append((spec.name, self))
+            spec.loader_state = None
+            if spec.submodule_search_locations is not None and spec.origin:
+                spec.submodule_search_locations[:] = [str(Path(spec.origin).parent)]
         return self.source
 
     def exec_module(self, module):
@@ -181,6 +188,7 @@ class _Target(Loader):
             module.__spec__ = self.spec  # importlib temporarily assigned the alias spec.
             return
 
+        imports, self.spec.loader_state = self.spec.loader_state, None
         self.spec.loader = self.loader
         try:
             self.loader.exec_module(module)
@@ -188,11 +196,12 @@ class _Target(Loader):
             # A retry can replace this entry before the last server exits.
             _dispose(module)
             raise
+        imports.append((self.spec.name, self))
 
     def acquire(self):
         # Changing a helper's __file__ before successful startup can redirect a running tool.
         source, path = self.source, self.path
-        if source is not None and source.__file__ != str(path) and (known := _imports.get(source.__name__)) and known.source is source:
+        if source is not None and source.__file__ != str(path) and (known := _import_of(source)):
             # on_dispose resolves __file__ from module globals.
             object.__setattr__(source, "_ReactiveModule__file", path)
             object.__setattr__(source, "__file__", str(path))
@@ -201,7 +210,7 @@ class _Target(Loader):
 
     def release(self):
         self.users -= 1
-        if not self.users and self not in _imports.values():
+        if not self.users and not any(entry is self for _, entry in _imports):
             self.close()
 
     def close(self):
@@ -231,15 +240,14 @@ def _load(module, rollback):
         source = import_module(module)
         if not isinstance(source, ReactiveModule) or not source.__file__:
             return source, None
-        cached = _imports.get(module)
-        path = cached.path if cached and cached.source is source else Path(source.__file__).resolve()
+        path = cached.path if (cached := _import_of(source)) else Path(source.__file__).resolve()
     else:
         path = path.resolve()
     if entry := _targets.get(path):
         return entry.source, entry
 
     # A running server may have imported this file before it became a target.
-    if source is None and (live := ReactiveModule.instances.get(path)) and (known := _imports.get(live.__name__)) and known.source is live and sys.modules.get(live.__name__) is live:
+    if source is None and (live := ReactiveModule.instances.get(path)) and _import_of(live) and sys.modules.get(live.__name__) is live:
         source = live
     key = str(path)
     new = source is None
@@ -287,7 +295,7 @@ async def mcp_server(target: str):
 
         # Reuse the target while letting Python bind the alias on its parent package.
         find = finder.find_spec
-        imports = {}
+        imports = []
 
         def resolve(fullname, path, target=None):
             spec = find(fullname, path, target)
@@ -295,7 +303,9 @@ async def mcp_server(target: str):
                 origin = Path(spec.origin).resolve()
                 if fullname == module:
                     spec.origin = str(origin)
-                imports[fullname] = spec.loader = _targets.get(origin) or _Target(origin, spec)
+                spec.loader = _targets.get(origin) or _Target(origin, spec)
+                # A host can evict a name between imports. Each module still needs disposal.
+                spec.loader_state = imports
             return spec
 
         finder.find_spec = resolve
@@ -316,7 +326,7 @@ async def mcp_server(target: str):
                 entry.acquire()
                 stack.callback(entry.release)
             # Cached imports bypass the finder, so all active servers share the same lifetime.
-            _imports.update(imports)
+            _imports.extend(imports)
             imports = _imports
             rollback.pop_all()
 
