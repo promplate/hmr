@@ -546,11 +546,10 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
                         continue
                     load = _load_handle(module)
                     # Snapshot namespace and private state BEFORE any invalidation, so rollback can restore the pre-transaction state.
-                    snapshot = _snapshot_module_state(module)
-                    dependents_snapshots: list[tuple[object, _ModuleSnapshot]] = []
+                    snapshots = [(module, _snapshot_module_state(module))]
                     for name in _MANIFEST.forced_dependents.get(rel, ()):
                         if dependent := by_name.get(name):
-                            dependents_snapshots.append((dependent, _snapshot_module_state(dependent)))
+                            snapshots.append((dependent, _snapshot_module_state(dependent)))
                     try:
                         load.invalidate()
                         load()
@@ -565,26 +564,21 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
                             dependent_load()
                             forced_dependents_reexecuted.append(name)
                         published.append({**record, "mode": "eager", "dirty_dependents": dirty_dependents, "forced_dependents_reexecuted": forced_dependents_reexecuted})
-                        settled.add(path)
-                        # This item re-executed these modules successfully, so an earlier item's rollback
-                        # of them no longer describes their state and must not be re-applied after the flush.
-                        rolled_back.pop(module, None)
-                        for name in forced_dependents_reexecuted:
-                            if (reexecuted := by_name.get(name)) is not None:
-                                rolled_back.pop(reexecuted, None)
-                    except BaseException as exc:
-                        # Target or forced dependent load failed: rollback all affected modules to their pre-transaction state.
-                        _restore_module_state(module, snapshot)
-                        rolled_back[module] = snapshot.dirty
-                        for dependent, dep_snapshot in dependents_snapshots:
-                            _restore_module_state(dependent, dep_snapshot)
-                            rolled_back[dependent] = dep_snapshot.dirty
-                        if not isinstance(exc, Exception):
-                            raise
+                    except Exception as exc:
                         if isinstance(exc, OSError) and _is_source_read_error(exc, load):
                             continue
                         rejected.append({**record, "error": f"{type(exc).__name__}: {exc}"})
-                        settled.add(path)
+                    else:
+                        # A successful reload supersedes any earlier rollback in this batch.
+                        for reexecuted, _ in snapshots:
+                            rolled_back.pop(reexecuted, None)
+                        snapshots.clear()
+                    finally:
+                        # Restore even on interruption, without catching or suppressing it.
+                        for affected, snapshot in snapshots:
+                            _restore_module_state(affected, snapshot)
+                            rolled_back[affected] = snapshot.dirty
+                    settled.add(path)
         finally:
             # The batch flush re-marks subscribers of reverted names dirty. A module rolled back to
             # a good state but left dirty will re-execute the still-broken file on the next attribute
