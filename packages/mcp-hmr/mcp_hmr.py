@@ -1,6 +1,6 @@
 import sys
 from asyncio import TaskGroup, gather
-from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, nullcontext
 from importlib import import_module
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec, module_from_spec
@@ -89,12 +89,13 @@ async def mcp_server(target: str):
     notify = _notifier(base_app)
 
     def refresh():
-        update(getattr(source, attr))
-        # SDK 1.x may validate a call against the last tools/list before it reaches the proxy.
-        getattr(base_app._mcp_server, "_tool_cache", {}).clear()  # noqa: SLF001
-        # Newer edits supersede all three notifications, even if a previous send is blocked.
-        pending.close()
-        pending.callback(tasks.create_task(notify()).cancel)
+        with nullcontext() if starting else reloader.error_filter:
+            update(getattr(source, attr))
+            # SDK 1.x may validate a call against the last tools/list before it reaches the proxy.
+            getattr(base_app._mcp_server, "_tool_cache", {}).clear()  # noqa: SLF001
+            # Newer edits supersede all three notifications, even if a previous send is blocked.
+            pending.close()
+            pending.callback(tasks.create_task(notify()).cancel)
 
     async with AsyncExitStack() as stack:
         reloader = AsyncReloader(".")
@@ -103,17 +104,24 @@ async def mcp_server(target: str):
 
         call_pre_reload_hooks()
         try:
-            if Path(module).is_file() and module not in sys.modules:  # noqa: ASYNC240
-                sys.modules[module] = source = module_from_spec(ModuleSpec(module, _loader, origin=module))
-                stack.callback(sys.modules.pop, module, None)
-                _loader.exec_module(source)
+            path = Path(module)
+            if path.is_file():  # noqa: ASYNC240
+                # Match HMR's resolved path so aliases share one reactive module.
+                key = str(path.resolve())  # noqa: ASYNC240
+                if (source := sys.modules.get(key)) is None:
+                    sys.modules[key] = source = module_from_spec(ModuleSpec(key, _loader, origin=module))
+                    stack.callback(sys.modules.pop, key, None)
+                    _loader.exec_module(source)
             else:
                 source = sys.modules.get(module) or import_module(module)
 
             tasks = await stack.enter_async_context(TaskGroup())
             pending = stack.enter_context(ExitStack())
             reload_app = stack.enter_context(HMR_CONTEXT.effect(refresh, call_immediately=False))
+            # Before hmr 0.7.4, effects run outside the reloader's error filter.
+            starting = True
             reload_app()
+            starting = False
         finally:
             call_post_reload_hooks()
 
