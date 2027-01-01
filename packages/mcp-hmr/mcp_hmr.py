@@ -188,7 +188,7 @@ def _unwatch(finder):
         _clear_imports(_imports)
 
 
-def _load(module, stack):
+def _load(module, rollback):
     from reactivity.hmr.core import ReactiveModule, _loader
 
     path = Path(module)
@@ -196,32 +196,30 @@ def _load(module, stack):
     if not path.is_file():
         source = import_module(module)
         if not isinstance(source, ReactiveModule) or not source.__file__:
-            return source
+            return source, None
         path = Path(source.__file__)
     path = path.resolve()
-    entry = _targets.get(path)
+    if entry := _targets.get(path):
+        return entry.source, entry
+
     # A running server may have imported this file before it became a target.
     if source is None and (live := ReactiveModule.instances.get(path)) and _imports.get(live.__name__) is live.__spec__ and sys.modules.get(live.__name__) is live:
         source = live
-    if new := entry is None and source is None:
+    new = source is None
+    if source is None:
         key = str(path)
         sys.modules[key] = source = module_from_spec(ModuleSpec(key, _loader, origin=key))
-    elif entry is None and source is not None and source.__file__ != str(path) and (spec := _imports.get(source.__name__)) is not None and spec is source.__spec__:
+    elif source.__file__ != str(path) and (spec := _imports.get(source.__name__)) is not None and spec is source.__spec__:
         # on_dispose resolves __file__ from module globals. Pin only promoted helpers.
         object.__setattr__(source, "_ReactiveModule__file", path)
         object.__setattr__(source, "__file__", str(path))
         vars(source)["__file__"] = spec.origin = str(path)
-    entry = entry or _Target(path, source)
-    entry.users += 1
+    entry = _Target(path, source)
+    # Roll back the target with its imports even if only the attribute lookup fails.
+    rollback.callback(entry.close)
     if new:
-        try:
-            _loader.exec_module(entry.source)
-        except BaseException:
-            # Imports can create aliases before failing. Never reuse a partial module.
-            entry.close()
-            raise
-    stack.callback(entry.release)
-    return entry.source
+        _loader.exec_module(source)
+    return entry.source, entry
 
 
 @asynccontextmanager
@@ -273,17 +271,19 @@ async def mcp_server(target: str):
         finder.find_spec = resolve
         call_pre_reload_hooks()
         try:
-            source = _load(module, stack)
-            tasks = await stack.enter_async_context(TaskGroup())
-            pending = stack.enter_context(ExitStack())
-            reload_app = stack.enter_context(HMR_CONTEXT.effect(refresh, call_immediately=False))
-            # Before hmr 0.7.4, effects run outside the reloader's error filter.
-            reload_app()
-            errors = reloader.error_filter
-        except BaseException:
-            _clear_imports(imports)
-            raise
-        else:
+            with ExitStack() as rollback:
+                rollback.callback(_clear_imports, imports)
+                source, entry = _load(module, rollback)
+                tasks = await stack.enter_async_context(TaskGroup())
+                pending = stack.enter_context(ExitStack())
+                reload_app = stack.enter_context(HMR_CONTEXT.effect(refresh, call_immediately=False))
+                # Before hmr 0.7.4, effects run outside the reloader's error filter.
+                reload_app()
+                errors = reloader.error_filter
+                rollback.pop_all()
+            if entry:
+                entry.users += 1
+                stack.callback(entry.release)
             # Cached imports bypass the finder, so all active servers share the same lifetime.
             _imports.update(imports)
             imports = _imports
