@@ -104,30 +104,34 @@ def _proxy():
             nonlocal client
             client = ProxyClient(app)
 
-    if (cache := getattr(base._mcp_server, "_tool_cache", None)) is None:  # noqa: SLF001
+    sdk = base._mcp_server  # noqa: SLF001
+    if (cache := getattr(sdk, "_tool_cache", None)) is None:
         return base, update
 
-    from fastmcp.server.middleware import Middleware
+    from mcp.types import ListToolsRequest
 
-    class CurrentTools(Middleware):
-        generation = 0
+    generation = 0
 
-        def replace(self, app):
-            update(app)
-            self.generation += 1
+    def replace(app):
+        nonlocal generation
+        update(app)
+        generation += 1
+        cache.clear()
+
+    list_tools = sdk.request_handlers[ListToolsRequest]
+
+    async def current_tools(request):
+        # FastMCP 2.x can yield during context cleanup after middleware returns.
+        # Check the generation after SDK 1.x writes the cache, before any caller can read it.
+        while True:
+            started = generation
+            result = await list_tools(request)
+            if started == generation:
+                return result
             cache.clear()
 
-        async def on_list_tools(self, context, call_next):
-            # Finish against the current target before SDK 1.x caches the result.
-            while True:
-                started = self.generation
-                tools = await call_next(context)
-                if started == self.generation:
-                    return tools
-
-    guard = CurrentTools()
-    base.add_middleware(guard)
-    return base, guard.replace
+    sdk.request_handlers[ListToolsRequest] = current_tools
+    return base, replace
 
 
 class _FileSpec(ModuleSpec):
@@ -145,6 +149,7 @@ class _FileSpec(ModuleSpec):
 
 @asynccontextmanager
 async def mcp_server(target: str):
+    from reactivity.hmr import fs
     from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, _loader
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
 
@@ -160,8 +165,13 @@ async def mcp_server(target: str):
             pending.callback(tasks.create_task(notify()).cancel)
 
     async with AsyncExitStack() as stack:
+        filters = getattr(fs, "_filters", [])
+        filter_count = len(filters)
         reloader = AsyncReloader(".")
         stack.callback(sys.meta_path.remove, sys.meta_path[0])  # AsyncReloader installs a finder but does not remove it.
+        # hmr >= 0.7.3 also appends a filesystem filter that retains the finder.
+        if len(filters) == filter_count + 1:
+            stack.callback(filters.remove, filters[filter_count])
         reloader.error_filter.exclude_filenames.add(__file__)
 
         call_pre_reload_hooks()
