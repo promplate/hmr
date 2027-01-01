@@ -79,6 +79,16 @@ def _proxy():
     return base, update
 
 
+class _FileSpec(ModuleSpec):
+    # Multiple servers can use the same file and exit in either order.
+    users = 0
+
+    def release(self, source):
+        self.users -= 1
+        if not self.users and sys.modules.get(self.name) is source:
+            del sys.modules[self.name]
+
+
 @asynccontextmanager
 async def mcp_server(target: str):
     from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, _loader
@@ -109,9 +119,12 @@ async def mcp_server(target: str):
                 # Match HMR's resolved path so aliases share one reactive module.
                 key = str(path.resolve())  # noqa: ASYNC240
                 if (source := sys.modules.get(key)) is None:
-                    sys.modules[key] = source = module_from_spec(ModuleSpec(key, _loader, origin=module))
-                    stack.callback(sys.modules.pop, key, None)
-                    _loader.exec_module(source)
+                    sys.modules[key] = source = module_from_spec(_FileSpec(key, _loader, origin=module))
+                if isinstance(spec := source.__spec__, _FileSpec):
+                    spec.users += 1
+                    stack.callback(spec.release, source)
+                    if spec.users == 1:
+                        _loader.exec_module(source)
             else:
                 source = sys.modules.get(module) or import_module(module)
 
