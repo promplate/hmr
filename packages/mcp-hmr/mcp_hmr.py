@@ -131,9 +131,9 @@ def _dispose(module):
     load.dispose()
 
 
-def _target(path, package=None):
+def _target(path, package):
     # Two packages can symlink the same file but resolve its relative imports differently.
-    return next((t for t in _targets if t.path == path and (not package or t.previous is not None or t.spec.parent in ("", package))), None)
+    return next((t for t in _targets if t.path == path and t.spec.parent == package), None)
 
 
 def _import_of(source):
@@ -167,6 +167,13 @@ def _unload(name, entry):
 def _clear_imports(imports):
     while imports:
         _unload(*imports.pop())
+
+
+class _FileSpec(ModuleSpec):
+    # The unique cache key is a path. Its dots don't denote a Python package.
+    @property
+    def parent(self):
+        return ""
 
 
 class _Target(Loader):
@@ -259,16 +266,16 @@ def _load(module, rollback):
         path = cached.path if (cached := _import_of(source)) else Path(source.__file__).resolve()
     else:
         path = path.resolve()
-    if entry := _target(path, source.__package__ if source else None):
+    if entry := _target(path, source.__package__ if source else ""):
         return entry.source, entry
 
     # A running server may have imported this file before it became a target.
-    if source is None and (live := ReactiveModule.instances.get(path)) and _import_of(live) and sys.modules.get(live.__name__) is live:
+    if source is None and (live := ReactiveModule.instances.get(path)) and not live.__package__ and _import_of(live) and sys.modules.get(live.__name__) is live:
         source = live
     key = str(path)
     new = source is None
     if source is None:
-        source = module_from_spec(ModuleSpec(key, _loader, origin=key))
+        source = module_from_spec(_FileSpec(key, _loader, origin=key))
     _targets.append(entry := _Target(path, source.__spec__, source))
     # Roll back the target with its imports even if only the attribute lookup fails.
     rollback.callback(entry.close)
