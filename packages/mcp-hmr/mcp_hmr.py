@@ -4,7 +4,7 @@ from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, nullconte
 from importlib import import_module
 from importlib.abc import Loader
 from importlib.machinery import ModuleSpec
-from importlib.util import find_spec, module_from_spec
+from importlib.util import LazyLoader, find_spec, module_from_spec
 from inspect import signature
 from pathlib import Path
 from weakref import WeakSet
@@ -169,18 +169,26 @@ class _Target(Loader):
     def __init__(self, path, spec, source=None):
         self.path = path
         self.source = source
+        self.record = None
         self.spec = spec
         self.loader = spec.loader if source is None else None
 
     def create_module(self, spec):
+        record, spec.loader_state = spec.loader_state, None
+        locations = spec.submodule_search_locations
         if self.loader is not None:
-            # Capture the actual module before its code can replace sys.modules[name].
+            # HMR derives __path__ from the origin, which can be a symlinked __init__.py.
+            package_dir = locations[0] if locations else None
             self.source = self.loader.create_module(spec)
-        else:
-            spec.loader_state.append((spec.name, self))
-            spec.loader_state = None
-            if spec.submodule_search_locations is not None and spec.origin:
-                spec.submodule_search_locations[:] = [str(Path(spec.origin).parent)]
+            if locations is not None and package_dir:
+                self.source.__path__[:] = locations[:] = [package_dir]
+            # LazyLoader can load the reactive namespace without calling our exec_module.
+            if not isinstance(spec.loader, LazyLoader):
+                self.record = record
+                return self.source
+        elif locations is not None and not locations and spec.origin:
+            locations[:] = [str(Path(spec.origin).parent)]
+        record((spec.name, self))
         return self.source
 
     def exec_module(self, module):
@@ -188,7 +196,6 @@ class _Target(Loader):
             module.__spec__ = self.spec  # importlib temporarily assigned the alias spec.
             return
 
-        imports, self.spec.loader_state = self.spec.loader_state, None
         self.spec.loader = self.loader
         try:
             self.loader.exec_module(module)
@@ -196,7 +203,8 @@ class _Target(Loader):
             # A retry can replace this entry before the last server exits.
             _dispose(module)
             raise
-        imports.append((self.spec.name, self))
+        if self.record is not None:
+            self.record((self.spec.name, self))
 
     def acquire(self):
         # Changing a helper's __file__ before successful startup can redirect a running tool.
@@ -300,12 +308,15 @@ async def mcp_server(target: str):
         def resolve(fullname, path, target=None):
             spec = find(fullname, path, target)
             if spec and spec.origin:
-                origin = Path(spec.origin).resolve()
+                file = Path(spec.origin)
+                origin = file.resolve()
                 if fullname == module:
+                    if spec.submodule_search_locations is not None:
+                        spec.submodule_search_locations[:] = [str(file.parent.resolve())]
                     spec.origin = str(origin)
                 spec.loader = _targets.get(origin) or _Target(origin, spec)
-                # A host can evict a name between imports. Each module still needs disposal.
-                spec.loader_state = imports
+                # A spec found during startup may be loaded after we switch to the shared list.
+                spec.loader_state = lambda item: imports.append(item)
             return spec
 
         finder.find_spec = resolve
