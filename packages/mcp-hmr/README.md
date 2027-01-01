@@ -3,29 +3,36 @@
 [![PyPI - Version](https://img.shields.io/pypi/v/mcp-hmr)](https://pypi.org/project/mcp-hmr/)
 [![PyPI - Downloads](https://img.shields.io/pypi/dw/mcp-hmr)](https://pepy.tech/projects/mcp-hmr)
 
-[Hot Module Reloading](https://pyth-on-line.promplate.dev/hmr) for MCP servers. Edit tools, resources, templates and prompts without restarting the server or reconnecting your client.
+Provides [Hot Module Reloading](https://pyth-on-line.promplate.dev/hmr) for MCP/FastMCP servers.
 
-Install `mcp-hmr` in the same environment as your server. It pulls in [FastMCP](https://github.com/PrefectHQ/fastmcp) to proxy both FastMCP and [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) servers. Your server can keep its existing imports.
+Use [FastMCP](https://github.com/PrefectHQ/fastmcp) 2.12+ or 3.x with the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) 1.x, or FastMCP 4.x with SDK 2.x. Both SDK and FastMCP servers run through a FastMCP proxy. Compatible libraries like [mcp-use](https://github.com/mcp-use/mcp-use/tree/main/libraries/python) are also supported.
 
-Use FastMCP 2.12+ or 3.x with SDK 1.x and FastMCP 4.x with SDK 2.x. Compatible servers such as [`mcp_use.MCPServer`](https://github.com/mcp-use/mcp-use/tree/main/libraries/python) also work.
-
-```sh
-uv add --dev mcp-hmr
-```
+> [!TIP]
+>
+> Here's the thing: With this package, you don't need to restart your MCP server on every code change. Just save your files, and the server automatically uses the latest code without dropping client connections.
 
 > [!WARNING]
-> Use this for local development. The outer server exposes your tools without the target's HTTP auth or custom routes. Configure access control on the outer app before exposing it to a network.
+> Configure authentication and custom HTTP routes on the outer app. The proxy does not inherit them from the target.
 
 ## CLI Usage
 
-From your project root, use a file path or a module name with the exported server instance.
+If your server instance is named `app` in `./path/to/main.py`, you can run:
 
 ```sh
 mcp-hmr ./path/to/main.py:app
+```
+
+Which will be equivalent to `fastmcp run ./path/to/main.py:app` but with [HMR](https://github.com/promplate/hmr) enabled.
+
+Or using module import format:
+
+```sh
 mcp-hmr main:app
 ```
 
-Only files under the current working directory are watched. Installed packages outside it can still be served.
+Now, whenever you save changes to your source code, the server will automatically reload without dropping the connection to the client.
+
+The CLI provides a simple way to get started, but if you need more control, you can also use `mcp_hmr` programmatically.
 
 ### Options
 
@@ -35,6 +42,8 @@ The options are aligned with those of [`fastmcp run`](https://gofastmcp.com/patt
 mcp-hmr --help
 ```
 
+The command supports the following options:
+
 | Option               | Description                                                   | Default                       |
 | -------------------- | ------------------------------------------------------------- | ----------------------------- |
 | `--transport` / `-t` | Transport protocol: `stdio`, `sse`, `http`, `streamable-http` | `stdio`                       |
@@ -42,27 +51,27 @@ mcp-hmr --help
 | `--host`             | Host to bind to for HTTP/SSE transports                       | `localhost`                   |
 | `--port`             | Port to bind to for HTTP/SSE transports                       | `8000`                        |
 | `--path`             | Route path for the server                                     | `/mcp` (http) or `/sse` (sse) |
-| `--stateless`        | Stateless HTTP with JSON responses where supported            | `False`                       |
-| `--no-cors`          | Disable permissive CORS on HTTP                               | `False`                       |
+| `--stateless`        | Sets `stateless_http=True` and `json_response=True`           | `False`                       |
+| `--no-cors`          | Disable CORS for HTTP transport                               | `False`                       |
 
 > [!NOTE]
-> The CLI enables permissive CORS for local HTTP development. Pass `--no-cors` to disable it. Programmatic callers can pass `middleware` to `run_with_hmr()`.
+> HTTP transport uses a permissive CORS policy by default for development convenience.
 
 ### Examples
 
-Use a custom HTTP host, port and path.
+Start with HTTP transport on custom host, port and path:
 
 ```sh
-mcp-hmr main:app -t http --host 127.0.0.1 --port 56789 --path /
+mcp-hmr main:app -t http --host 0.0.0.0 --port 56789 --path /
 ```
 
-Enable debug logging.
+Start with debug logging:
 
 ```sh
 mcp-hmr main:app -l DEBUG
 ```
 
-Use the `streamable-http` alias.
+Use streamable-http transport:
 
 ```sh
 mcp-hmr main:app -t streamable-http --port 8000
@@ -70,39 +79,63 @@ mcp-hmr main:app -t streamable-http --port 8000
 
 ## Programmatic API
 
-Use `await mcp_hmr.run_with_hmr("main:app", transport="http")` to run the server directly. To mount it in FastAPI, put the following in a separate file and start it from your project root.
+For more advanced use cases, you can integrate `mcp_hmr` directly into your existing codebase.
+Say you have a FastAPI server `app`:
 
 ```python
-import asyncio
-
-from fastapi import FastAPI
 from mcp_hmr import mcp_server
 from uvicorn import Config, Server
 
+app: FastAPI = ...
 
-async def main():
-    async with mcp_server("main:app") as mcp:
-        mcp_app = mcp.http_app(path="/mcp")
-        # Mounted ASGI apps need the parent to start their session manager.
-        app = FastAPI(lifespan=mcp_app.router.lifespan_context)
-        app.mount("/", mcp_app)
-        await Server(Config(app)).serve()
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+async with mcp_server("path/to/mcp-server.py:mcp") as mcp:
+    # mcp.add_middleware(...)
+    app.mount("/", mcp.http_app("/mcp"))  # mount the auto-reloading MCP server to your FastAPI app
+    await Server(Config(app)).serve()
 ```
 
-Let `mcp_server()` import the target. Keep its context open for the whole server lifetime, including any tasks that use it. Run one watcher per process because reloads share a reactive context.
-
-### What reloads
-
-The outer FastMCP server owns the transport, name and instructions. Each save switches the proxy to the updated target while clients stay connected. The target's lifespan follows proxy connections, so keep long-lived resources on the outer app.
-
-If an edit fails before assigning the server, the previous version keeps serving. An error after assignment can leave a partially registered server until the next save. Related files may reload separately. For SDK tools that can finish during a reload, returning a `dict` avoids validating an old instance against a reloaded Pydantic class.
+This is useful when you want to extend your server with additional features like CORS middleware while maintaining HMR capabilities.
 
 ### List Changed Notifications
 
-After a reload, `mcp-hmr` tells clients to refresh tools, resources and prompts. Clients using the initialization handshake receive `list_changed` notifications over their connection. On protocol `2026-07-28`, clients must open a `subscriptions/listen` stream for the lists they cache. FastMCP 4.2.5+ handles this through its own notification API and honors its subscription settings.
+After each reload, `mcp-hmr` automatically sends `list_changed` notifications for tools, resources, and prompts to connected clients.
 
-If you change a tool's `Mcp-Param-*` header mappings, have your Streamable HTTP client request `tools/list` before calling the tool again. Until then, FastMCP can validate the call against the old schema and return HTTP 400.
+This matters because many MCP clients cache the initial lists they receive. Without these notifications, newly added or removed tools/resources/prompts may stay invisible until you fully restart the server.
+
+Clients using the initialization handshake receive these notifications automatically. On protocol `2026-07-28`, clients subscribe to the lists they cache via `subscriptions/listen`.
+
+> [!NOTE]
+>
+> ### Tips for using the programmatic API
+>
+> 1. Provide the correct target import path `mcp_server("path/to/mcp-server.py:mcp")` / `mcp_server("module.submodule:mcp")`. Test it first with `mcp-hmr <target>`.
+> 2. The target module must **not be imported yet** when calling `mcp_server(target)`, or hot-reloading won't work.
+> 3. Hot reloading only works within the `async with mcp_server(...) as mcp:` block. Especially caution for cases that code implicitly exit this block like:
+>
+> ```python
+> async with anyio.create_task_group() as tg, mcp_server("path/to/mcp-server.py:mcp") as mcp:
+>     tg.start_soon(mcp.run_async)
+> ```
+>
+> Here, `mcp.run_async()` is awaited when the `async with anyio.create_task_group()` block exits, but the `mcp_server` context is already closed. Fix this by swapping the context manager order:
+>
+> ```python
+> async with mcp_server("...") as mcp, create_task_group() as tg:  # note the order
+>     tg.start_soon(mcp.run_async)
+> ```
+>
+> Or await the `mcp.run_async()` task within the same block:
+>
+> ```python
+> async with anyio.create_task_group() as tg, mcp_server("...") as mcp:
+>     event = anyio.Event()
+>
+>     @tg.start_soon
+>     async def _():
+>         await mcp.run_async()
+>         event.set()
+>
+>     await event.wait()
+> ```
+>
+> Of course the simplest approach is `await mcp.run_async()` directly. The task group example above assumes you already have some existing lifespan management that requires running the MCP server within a task group.
