@@ -119,7 +119,7 @@ def _proxy():
     return base, replace
 
 
-_targets: dict[Path, "_Target"] = {}
+_targets: list["_Target"] = []
 _imports: list[tuple[str, "_Target"]] = []
 _finders = set()
 
@@ -129,6 +129,11 @@ def _dispose(module):
     load = module._ReactiveModule__load  # noqa: SLF001
     load.dirty = False
     load.dispose()
+
+
+def _target(path, package=None):
+    # Two packages can symlink the same file but resolve its relative imports differently.
+    return next((t for t in _targets if t.path == path and (not package or t.previous is not None or t.spec.parent in ("", package))), None)
 
 
 def _import_of(source):
@@ -222,7 +227,7 @@ class _Target(Loader):
             self.close()
 
     def close(self):
-        del _targets[self.path]
+        _targets.remove(self)
         if self.previous is not None:
             _dispose(self.source)
             if sys.modules.get(key := str(self.path)) is self.source:
@@ -234,7 +239,7 @@ def _unwatch(finder):
     sys.meta_path.remove(finder)
     _finders.remove(finder)
     if not _finders:
-        for target in tuple(_targets.values()):
+        for target in tuple(_targets):
             target.close()
         _clear_imports(_imports)
 
@@ -251,7 +256,7 @@ def _load(module, rollback):
         path = cached.path if (cached := _import_of(source)) else Path(source.__file__).resolve()
     else:
         path = path.resolve()
-    if entry := _targets.get(path):
+    if entry := _target(path, source.__package__ if source else None):
         return entry.source, entry
 
     # A running server may have imported this file before it became a target.
@@ -261,7 +266,7 @@ def _load(module, rollback):
     new = source is None
     if source is None:
         source = module_from_spec(ModuleSpec(key, _loader, origin=key))
-    _targets[path] = entry = _Target(path, source.__spec__, source)
+    _targets.append(entry := _Target(path, source.__spec__, source))
     # Roll back the target with its imports even if only the attribute lookup fails.
     rollback.callback(entry.close)
     if new:
@@ -314,7 +319,7 @@ async def mcp_server(target: str):
                     if spec.submodule_search_locations is not None:
                         spec.submodule_search_locations[:] = [str(file.parent.resolve())]
                     spec.origin = str(origin)
-                spec.loader = _targets.get(origin) or _Target(origin, spec)
+                spec.loader = _target(origin, spec.parent) or _Target(origin, spec)
                 # A spec found during startup may be loaded after we switch to the shared list.
                 spec.loader_state = lambda item: imports.append(item)
             return spec
