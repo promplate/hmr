@@ -127,15 +127,19 @@ _finders = set()
 def _unload(name, entry):
     from reactivity.hmr.core import ReactiveModule
 
-    source = sys.modules.get(name)
-    if source is None or source is not entry.source:
+    source = entry.source
+    if source is None:
         return
+    # Failed imports and replacements can remove the original module before cleanup.
     if name == entry.spec.name:
         source._ReactiveModule__load.dispose()  # noqa: SLF001
+    if sys.modules.get(name) is not source:
+        return
     del sys.modules[name]
     parent, _, child = name.rpartition(".")
-    if (package := sys.modules.get(parent)) and vars(package).get(child) is source:
-        del vars(package)[child]
+    package = sys.modules.get(parent)
+    if isinstance(namespace := getattr(package, "__dict__", None), dict) and namespace.get(child) is source:
+        del namespace[child]
         if isinstance(package, ReactiveModule):
             # Clearing the signal through normal deletion can reimport a file during teardown.
             package._ReactiveModule__namespace_proxy._keys[child]._value = False  # type: ignore  # noqa: SLF001
@@ -154,20 +158,28 @@ class _Target(Loader):
         self.path = path
         self.source = source
         self.spec = spec
+        self.loader = spec.loader if source is None else None
 
     def create_module(self, spec):
-        if self.source is None:
-            from reactivity.hmr.core import _loader
-
+        if self.loader is not None:
             # Capture the actual module before its code can replace sys.modules[name].
-            spec.loader = _loader
-            self.source = _loader.create_module(spec)
+            self.source = self.loader.create_module(spec)
         elif spec.submodule_search_locations is not None and spec.origin:
             spec.submodule_search_locations[:] = [str(Path(spec.origin).parent)]
         return self.source
 
     def exec_module(self, module):
-        module.__spec__ = self.spec  # importlib temporarily assigned the alias spec.
+        if self.loader is None:
+            module.__spec__ = self.spec  # importlib temporarily assigned the alias spec.
+            return
+
+        self.spec.loader = self.loader
+        try:
+            self.loader.exec_module(module)
+        except BaseException:
+            # A retry can replace this entry before the last server exits.
+            module._ReactiveModule__load.dispose()  # noqa: SLF001
+            raise
 
     def acquire(self):
         # Changing a helper's __file__ before successful startup can redirect a running tool.
