@@ -98,24 +98,20 @@ def _proxy():
 
 @asynccontextmanager
 async def mcp_server(target: str):
-    from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, _loader
-    from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
+    from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, ReactiveModule, _loader
+    from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks, on_dispose
 
     module, attr = target.rsplit(":", 1)
     base_app, update = _proxy()
     notify = _notifier(base_app)
 
     def refresh():
-        app = getattr(source, attr)
-        if reloader.loaded:
-            publish(app)
-        else:
-            # HMR flushes effects even when module execution raises. Wait for a successful load.
-            reloader.candidate = app
-
-    def publish(app):
-        update(app)
-        reloader.candidate = None
+        if not reloader.loaded and isinstance(source, ReactiveModule):
+            # Subscribe to the binding only after the module finishes. HMR flushes effects even on errors.
+            _loader.exec_module(source)
+            if vars(source).get(attr) is None:
+                raise AttributeError(f"Module {module!r} has no attribute {attr!r}")
+        update(getattr(source, attr))
         reloader.loaded = True
         reloader.error_filter = errors
         # SDK 1.x may validate a call against the last tools/list before it reaches the proxy.
@@ -126,21 +122,28 @@ async def mcp_server(target: str):
 
     class Reloader(AsyncReloader):
         loaded = False
-        candidate = None
+        waiting = False
+
+        def before_retry(self):
+            # User disposal hooks need the old app. Clear it afterwards so re-exporting the same app works.
+            self.waiting = False
+            if attr in vars(source):
+                setattr(source, attr, None)
 
         def on_changes(self, files: set[Path]):
-            # A new Python file may supply a missing dependency of the entry module.
-            if not self.loaded and (origin := getattr(source, "__file__", None)) and any(path.suffix == ".py" for path in files):
-                files.add(Path(origin).resolve())
-            # If execution failed before we tracked the binding, pick it up on the first successful save.
-            previous = None if self.loaded else vars(source).get(attr)
-            with errors:
-                self.candidate = None
+            if self.loaded or not isinstance(source, ReactiveModule) or not source.__file__:
                 super().on_changes(files)
-                if not self.loaded and self.candidate is None and vars(source).get(attr) is not previous:
+                return
+            if not self.waiting:
+                on_dispose(self.before_retry, source.__file__)
+                self.waiting = True
+            with errors:
+                super().on_changes(files)
+                # A newly created dependency may not have been tracked by the failed import.
+                if self.waiting and (entry := Path(source.__file__).resolve()) not in files and any(file.suffix == ".py" for file in files):
+                    super().on_changes({entry})
+                if not self.waiting and vars(source).get(attr) is not None:
                     reload_app()
-                if self.candidate is not None:
-                    publish(self.candidate)
 
     async with AsyncExitStack() as stack:
         reloader = Reloader(".")
@@ -167,7 +170,6 @@ async def mcp_server(target: str):
         reload_app = stack.enter_context(HMR_CONTEXT.effect(refresh, call_immediately=False))
         with errors:
             reload_app()
-            publish(reloader.candidate)
         call_post_reload_hooks()
         tasks.create_task(reloader.start_watching())
         stack.callback(reloader.stop_watching)
