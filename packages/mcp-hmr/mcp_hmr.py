@@ -169,6 +169,16 @@ class _Target(Loader):
     def exec_module(self, module):
         module.__spec__ = self.spec  # importlib temporarily assigned the alias spec.
 
+    def acquire(self):
+        # Changing a helper's __file__ before successful startup can redirect a running tool.
+        source, path = self.source, self.path
+        if source is not None and source.__file__ != str(path) and (known := _imports.get(source.__name__)) and known.source is source:
+            # on_dispose resolves __file__ from module globals.
+            object.__setattr__(source, "_ReactiveModule__file", path)
+            object.__setattr__(source, "__file__", str(path))
+            vars(source)["__file__"] = known.spec.origin = str(path)
+        self.users += 1
+
     def release(self):
         self.users -= 1
         if not self.users and self not in _imports.values():
@@ -212,11 +222,6 @@ def _load(module, rollback):
     if source is None:
         key = str(path)
         sys.modules[key] = source = module_from_spec(ModuleSpec(key, _loader, origin=key))
-    elif source.__file__ != str(path) and (known := _imports.get(source.__name__)) and known.source is source:
-        # on_dispose resolves __file__ from module globals. Pin only promoted helpers.
-        object.__setattr__(source, "_ReactiveModule__file", path)
-        object.__setattr__(source, "__file__", str(path))
-        vars(source)["__file__"] = known.spec.origin = str(path)
     _targets[path] = entry = _Target(path, source.__spec__, source)
     # Roll back the target with its imports even if only the attribute lookup fails.
     rollback.callback(entry.close)
@@ -282,7 +287,7 @@ async def mcp_server(target: str):
                 errors = reloader.error_filter
                 rollback.pop_all()
             if entry:
-                entry.users += 1
+                entry.acquire()
                 stack.callback(entry.release)
             # Cached imports bypass the finder, so all active servers share the same lifetime.
             _imports.update(imports)
