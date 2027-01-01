@@ -5,8 +5,8 @@ from importlib import import_module
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec, module_from_spec
 from inspect import signature
+from logging import getLogger
 from pathlib import Path
-from traceback import print_exc
 from weakref import WeakSet
 
 __version__ = "0.0.3.5"
@@ -64,7 +64,7 @@ def _notifier(app):
             try:
                 await gather(publisher.notify_tools_changed(), publisher.notify_resources_changed(), publisher.notify_prompts_changed())
             except Exception:
-                print_exc()
+                getLogger(__name__).exception("Failed to notify MCP subscribers")
         await gather(*(send(c) for c in connections), return_exceptions=True)
 
     return notify
