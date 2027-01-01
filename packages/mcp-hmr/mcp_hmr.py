@@ -88,30 +88,34 @@ def _proxy():
             nonlocal client
             client = ProxyClient(app)
 
-    if (cache := getattr(base._mcp_server, "_tool_cache", None)) is None:  # noqa: SLF001
+    sdk = base._mcp_server  # noqa: SLF001
+    if (cache := getattr(sdk, "_tool_cache", None)) is None:
         return base, update
 
-    from fastmcp.server.middleware import Middleware
+    from mcp.types import ListToolsRequest
 
-    class CurrentTools(Middleware):
-        generation = 0
+    generation = 0
 
-        def replace(self, app):
-            update(app)
-            self.generation += 1
+    def replace(app):
+        nonlocal generation
+        update(app)
+        generation += 1
+        cache.clear()
+
+    list_tools = sdk.request_handlers[ListToolsRequest]
+
+    async def current_tools(request):
+        # FastMCP 2.x can yield during context cleanup after middleware returns.
+        # Check the generation after SDK 1.x writes the cache, before any caller can read it.
+        while True:
+            started = generation
+            result = await list_tools(request)
+            if started == generation:
+                return result
             cache.clear()
 
-        async def on_list_tools(self, context, call_next):
-            # Finish against the current target before SDK 1.x caches the result.
-            while True:
-                started = self.generation
-                tools = await call_next(context)
-                if started == self.generation:
-                    return tools
-
-    guard = CurrentTools()
-    base.add_middleware(guard)
-    return base, guard.replace
+    sdk.request_handlers[ListToolsRequest] = current_tools
+    return base, replace
 
 
 def mcp_server(target: str):
