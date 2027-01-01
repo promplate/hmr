@@ -361,6 +361,18 @@ def _module_name(module) -> str:
     return object.__getattribute__(module, "__name__")
 
 
+def _is_source_read_error(exc: OSError, load) -> bool:
+    # A read can fail after open() without setting OSError.filename. Check the
+    # loader's direct call to read_text so even a module reading its own __file__
+    # gets a normal rejection if its code raises an I/O error.
+    tb = exc.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code is load.fn.__code__:
+            return tb.tb_next is not None and tb.tb_next.tb_frame.f_code is Path.read_text.__code__
+        tb = tb.tb_next
+    return False
+
+
 class _ModuleSnapshot(NamedTuple):
     """Everything rollback must put back, captured before the first invalidation of a transaction.
 
@@ -569,8 +581,7 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
                             rolled_back[dependent] = dep_snapshot.dirty
                         if not isinstance(exc, Exception):
                             raise
-                        # The loader reads the source again. An unrelated I/O error in user code is still a rejection.
-                        if isinstance(exc, OSError) and exc.filename == str(path):
+                        if isinstance(exc, OSError) and _is_source_read_error(exc, load):
                             continue
                         rejected.append({**record, "error": f"{type(exc).__name__}: {exc}"})
                         settled.add(path)
