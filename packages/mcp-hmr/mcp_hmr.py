@@ -88,35 +88,30 @@ def _proxy():
             nonlocal client
             client = ProxyClient(app)
 
-    # A tools/list started before a reload can repopulate the SDK 1.x cache after we clear it.
-    sdk = base._mcp_server  # noqa: SLF001
-    if (cache := getattr(sdk, "_tool_cache", None)) is None:
+    if (cache := getattr(base._mcp_server, "_tool_cache", None)) is None:  # noqa: SLF001
         return base, update
 
-    from mcp.types import ListToolsRequest
+    from fastmcp.server.middleware import Middleware
 
-    generation = 0
-    list_tools = sdk.request_handlers[ListToolsRequest]
+    class CurrentTools(Middleware):
+        generation = 0
 
-    async def list_tools_with_cache_check(request):
-        while True:
-            started = generation
-            result = await list_tools(request)
-            if started == generation:
-                return result
+        def replace(self, app):
+            update(app)
+            self.generation += 1
             cache.clear()
-            # Only retry the SDK's internal cache fill for tools/call (request=None).
-            if request is not None:
-                return result
 
-    sdk.request_handlers[ListToolsRequest] = list_tools_with_cache_check
+        async def on_list_tools(self, context, call_next):
+            # Finish against the current target before SDK 1.x caches the result.
+            while True:
+                started = self.generation
+                tools = await call_next(context)
+                if started == self.generation:
+                    return tools
 
-    def reload_target(app):
-        nonlocal generation
-        update(app)
-        generation += 1
-
-    return base, reload_target
+    guard = CurrentTools()
+    base.add_middleware(guard)
+    return base, guard.replace
 
 
 def mcp_server(target: str):
@@ -149,8 +144,6 @@ def mcp_server(target: str):
     @async_effect(context=HMR_CONTEXT, call_immediately=False)
     async def main():
         update(get_app())
-        # SDK 1.x may validate a call against the last tools/list before it reaches the proxy.
-        getattr(base_app._mcp_server, "_tool_cache", {}).clear()  # noqa: SLF001
         # Newer edits supersede all three notifications, even if a previous send is blocked.
         pending.close()
         pending.callback(tg.create_task(notify()).cancel)
