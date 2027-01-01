@@ -76,7 +76,35 @@ def _proxy():
             nonlocal client
             client = ProxyClient(app)
 
-    return base, update
+    # A tools/list started before a reload can repopulate the SDK 1.x cache after we clear it.
+    sdk = base._mcp_server  # noqa: SLF001
+    if (cache := getattr(sdk, "_tool_cache", None)) is None:
+        return base, update
+
+    from mcp.types import ListToolsRequest
+
+    generation = 0
+    list_tools = sdk.request_handlers[ListToolsRequest]
+
+    async def list_tools_with_cache_check(request):
+        while True:
+            started = generation
+            result = await list_tools(request)
+            if started == generation:
+                return result
+            cache.clear()
+            # Only retry the SDK's internal cache fill for tools/call (request=None).
+            if request is not None:
+                return result
+
+    sdk.request_handlers[ListToolsRequest] = list_tools_with_cache_check
+
+    def reload_target(app):
+        nonlocal generation
+        update(app)
+        generation += 1
+
+    return base, reload_target
 
 
 def mcp_server(target: str):
@@ -146,12 +174,21 @@ async def run_with_hmr(target: str, log_level: str | None = None, transport="std
     async with mcp_server(target) as mcp:
         match transport:
             case "stdio":
-                # FastMCP 2.12 lacks log_level on stdio and json_response on HTTP.
-                options = {"log_level": log_level} if "log_level" in signature(mcp.run_stdio_async).parameters else {}
-                await mcp.run_stdio_async(show_banner=False, **options)
+                if "log_level" in signature(mcp.run_stdio_async).parameters:
+                    await mcp.run_stdio_async(show_banner=False, log_level=log_level)
+                else:  # Early FastMCP 2.12 releases lack the log_level option.
+                    from logging import getLogger
+
+                    with ExitStack() as stack:
+                        if log_level:
+                            logger = getLogger("FastMCP")
+                            stack.callback(logger.setLevel, logger.level)
+                            logger.setLevel(log_level.upper())
+                        await mcp.run_stdio_async(show_banner=False)
             case "http" | "streamable-http":
-                if "json_response" not in signature(mcp.run_http_async).parameters:
-                    kwargs.pop("json_response", None)
+                # FastMCP 2.12 reads json_response from the server settings.
+                if "json_response" not in signature(mcp.run_http_async).parameters and (json_response := kwargs.pop("json_response", None)) is not None:
+                    mcp.settings.json_response = json_response
                 await mcp.run_http_async(log_level=log_level, **kwargs)
             case "sse":
                 # for older FastMCP versions
