@@ -102,7 +102,7 @@ After each reload, `mcp-hmr` automatically sends `list_changed` notifications fo
 
 This matters because many MCP clients cache the initial lists they receive. Without these notifications, newly added or removed tools/resources/prompts may stay invisible until you fully restart the server.
 
-Clients using the initialization handshake receive these notifications automatically. On protocol `2026-07-28`, clients subscribe to the lists they cache via `subscriptions/listen`.
+Clients using the initialization handshake receive these notifications automatically. On protocol `2026-07-28`, clients subscribe to the lists they cache via `subscriptions/listen`. On FastMCP 4, refresh `tools/list` after changing an `x-mcp-header` mapping so HTTP clients use the latest `Mcp-Param-*` headers.
 
 > [!NOTE]
 >
