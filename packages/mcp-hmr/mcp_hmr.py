@@ -124,15 +124,20 @@ async def mcp_server(target: str):
                 with self.error_filter:
                     reload_app()
 
-    async with TaskGroup() as tasks, AsyncExitStack() as stack:
+    async with AsyncExitStack() as stack:
         reloader = Reloader(".")
         stack.callback(sys.meta_path.remove, sys.meta_path[0])  # AsyncReloader installs a finder but does not remove it.
         reloader.error_filter.exclude_filenames.add(__file__)
-        pending = stack.enter_context(ExitStack())
         call_pre_reload_hooks()
         source = sys.modules.get(module)
-        if source is None and Path(module).is_file():  # noqa: ASYNC240
-            sys.modules[module] = source = module_from_spec(ModuleSpec(module, _loader, origin=module))
+        if source is None:
+            if Path(module).is_file():  # noqa: ASYNC240
+                sys.modules[module] = source = module_from_spec(ModuleSpec(module, _loader, origin=module))
+            elif find_spec(module) is None:
+                raise ModuleNotFoundError(f"No module named {module!r}", name=module)
+
+        tasks = await stack.enter_async_context(TaskGroup())
+        pending = stack.enter_context(ExitStack())
         reload_app = stack.enter_context(HMR_CONTEXT.effect(refresh, call_immediately=False))
         with reloader.error_filter:
             reload_app()
