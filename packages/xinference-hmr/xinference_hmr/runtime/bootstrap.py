@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import atexit
 import os
+import sys
 import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -23,7 +25,7 @@ from typing import Any, NamedTuple
 from watchfiles import Change, watch
 
 from . import telemetry
-from .scope import Manifest, ScopeError, build_manifest, load_manifest, sha256, syntax_preflight
+from .scope import TARGET, Manifest, ScopeError, build_manifest, load_manifest, sha256, syntax_preflight
 from .telemetry import active_scopes, event
 
 _INSTALL_LOCK = threading.Lock()
@@ -72,8 +74,12 @@ def install_from_env() -> None:
 
         include_paths = [str((source_root / relative).resolve()) for relative in manifest.reactive_paths]
 
-        from reactivity.hmr.core import patch_meta_path
+        from reactivity.hmr.core import get_path_module_map, patch_meta_path
 
+        # A finder cannot intercept an import that was already cached by sitecustomize.
+        cached = sys.modules.get(TARGET.removesuffix(".py").replace("/", "."))
+        if cached is not None and get_path_module_map().get(source_root / TARGET) is not cached:
+            raise ScopeError(f"{TARGET} was imported before HMR and is not reactive")
         patch_meta_path(includes=include_paths)
 
         event("hmr_installed", pid=os.getpid(), includes=include_paths, manifest_paths=list(manifest.reactive_paths))
@@ -87,11 +93,13 @@ def install_from_env() -> None:
         _INSTALLED = True
 
 
-def _start_watcher() -> None:
+def _start_watcher() -> Future[list[str]]:
     global _WATCH_STOP, _WATCH_THREAD
+    ready: Future[list[str]] = Future()
     _WATCH_STOP = threading.Event()
-    _WATCH_THREAD = threading.Thread(target=_watch, name="xinference-hmr-watch", daemon=True)
+    _WATCH_THREAD = threading.Thread(target=_watch, args=(ready,), name="xinference-hmr-watch", daemon=True)
     _WATCH_THREAD.start()
+    return ready
 
 
 def _digests_on_disk(manifest: Manifest) -> list[tuple[str, str, Path]]:
@@ -126,8 +134,8 @@ def _reset_digest_baseline(manifest: Manifest) -> None:
         _FILE_DIGESTS.update({relative: digest for relative, digest, _ in digests})
 
 
-def _rescan_after_gap(manifest: Manifest) -> list[str]:
-    """Queue every watched file whose content no longer matches the baseline.
+def _rescan_after_gap(manifest: Manifest) -> tuple[list[str], set[Path]]:
+    """Queue changed files and return both the missed edits and the paths successfully read.
 
     This is what makes a restart honest. While no watcher was running, nothing observed the
     filesystem, and an edit made in that window will never be announced again: the file is not
@@ -149,7 +157,7 @@ def _rescan_after_gap(manifest: Manifest) -> list[str]:
                 # `setdefault`: a record the watcher queued for this path is newer than this one.
                 _PENDING.setdefault(resolved, {"path": relative, "seen_at": now, "source": "rescan"})
                 missed.append(relative)
-    return missed
+    return missed, {path for _, _, path in digests}
 
 
 def _recovery_exhausted(*, watcher_failed: bool, restarts: int) -> bool:
@@ -216,18 +224,20 @@ def _recover_watcher() -> dict[str, Any]:
                 return {"attempted": False, "recovered": False, "exhausted": True, "restarts": _WATCHER_RESTARTS, "missed": []}
             _WATCHER_RESTARTS += 1
             attempt = _WATCHER_RESTARTS
-        manifest = _MANIFEST
-        assert manifest is not None
         _stop_watcher()  # the dead thread may still be joinable; a stale `_WATCH_STOP` must not stop the new one
-        missed = _rescan_after_gap(manifest)
         with _STATE_LOCK:
             _WATCHER_FAILED = False  # cleared before the start: a thread that dies immediately sets it again
-        _start_watcher()
+        ready = _start_watcher()
+        try:
+            missed = ready.result(timeout=5)
+        except TimeoutError:
+            # The watcher still reconciles on its first tick, even if the filesystem is slow.
+            missed = []
         thread = _WATCH_THREAD
         alive = thread is not None and thread.is_alive()
         with _STATE_LOCK:
             failed_again = _WATCHER_FAILED
-        recovered = alive and not failed_again
+        recovered = ready.done() and alive and not failed_again
         event("watcher_recovery", attempt=attempt, budget=budget, recovered=recovered, missed=missed)
         return {"attempted": True, "recovered": recovered, "restarts": attempt, "missed": missed}
 
@@ -255,24 +265,46 @@ def _stop_watcher() -> None:
         thread.join(timeout=5)
 
 
-def _watch() -> None:
+def _watch(ready: Future[list[str]]) -> None:
     global _WATCHER_FAILED
     assert _MANIFEST is not None
     source_root = _MANIFEST.source_root
     try:
-        watch_paths = [str(source_root / relative) for relative in sorted(_MANIFEST.reactive_paths)]
+        # Editors can replace a file on save. Watch its directory so the next save
+        # still reaches us after the original inode disappears.
+        watch_paths = {source_root / relative for relative in _MANIFEST.reactive_paths}
+        revisions = {path: _revision(path) for path in watch_paths}
         for changes in watch(
-            *watch_paths,
+            *sorted({path.parent for path in watch_paths}),
+            recursive=False,
+            watch_filter=None,
             debounce=int(os.getenv("HMR_XINFERENCE_DEBOUNCE_MS", "300")),
             step=50,
+            rust_timeout=100,
+            yield_on_timeout=True,
             stop_event=_WATCH_STOP,
         ):
+            # watch() registers lazily. Its first yield (including a timeout) closes the gap
+            # between the previous observation and registration, even on an idle directory.
+            if not ready.done():
+                missed, scanned = _rescan_after_gap(_MANIFEST)
+                # An edit made before registration gets no event. Retry it on timeout
+                # if the rescan could stat the file but could not read its contents.
+                for path in watch_paths - scanned:
+                    revisions[path] = None
+                ready.set_result(missed)
+            # Polling can miss consecutive saves within one second. Check metadata
+            # even on timeouts, but avoid hashing unchanged files on every tick.
+            notified = {Path(raw) for change, raw in changes if change is not Change.deleted}
             now = time.monotonic()
             observed: list[tuple[Path, str, str]] = []
-            for change, raw in changes:
-                if change is Change.deleted:
+            for watched in watch_paths:
+                revision = _revision(watched)
+                if revision == revisions[watched] and watched not in notified:
                     continue
-                path = Path(raw).resolve()
+                if revision is None:
+                    continue
+                path = watched.resolve()
                 try:
                     rel = path.relative_to(source_root).as_posix()
                 except ValueError:
@@ -282,8 +314,13 @@ def _watch() -> None:
                 try:
                     digest = sha256(path)
                 except (ScopeError, OSError):
+                    revisions[watched] = None
                     continue
+                # A transient read failure must leave this revision eligible for the next poll.
+                revisions[watched] = revision
                 observed.append((path, rel, digest))
+            if not observed:
+                continue
             with _STATE_LOCK:
                 for path, rel, digest in observed:
                     if _FILE_DIGESTS.get(rel) == digest:
@@ -295,6 +332,9 @@ def _watch() -> None:
         with _STATE_LOCK:
             _WATCHER_FAILED = True
         event("watcher_failed", error=f"{type(exc).__name__}: {exc}")
+    finally:
+        if not ready.done():
+            ready.set_result([])
 
 
 def _revision(path: Path) -> tuple[int, int, int] | None:
@@ -319,6 +359,27 @@ def _load_handle(module):
 
 def _module_name(module) -> str:
     return object.__getattribute__(module, "__name__")
+
+
+def _is_source_read_error(exc: OSError, load) -> bool:
+    # A read can fail after open() without setting OSError.filename. Check the
+    # loader's direct call to read_text so even a module reading its own __file__
+    # gets a normal rejection if its code raises an I/O error.
+    tb = exc.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code is load.fn.__code__:
+            return tb.tb_next is not None and tb.tb_next.tb_frame.f_code is Path.read_text.__code__
+        tb = tb.tb_next
+    return False
+
+
+def _format_reload_error(exc: Exception) -> str:
+    # An exception's __str__ can depend on partially initialized module globals.
+    # A formatting failure would abort the request and requeue the broken edit.
+    try:
+        return f"{type(exc).__name__}: {exc}"
+    except Exception:
+        return type(exc).__name__
 
 
 class _ModuleSnapshot(NamedTuple):
@@ -368,6 +429,12 @@ def _restore_module_state(module, snapshot: _ModuleSnapshot) -> None:
     # `delattr` reaches `ModuleType.__delattr__`, which looks in the real dict and raises
     # `AttributeError` for a name that only exists in the namespace.
     proxy = module._ReactiveModule__namespace_proxy  # noqa: SLF001
+    # A deletion via globals() bypasses the proxy. Restore any missing backing
+    # entries before the proxy tries to read or delete them. New names get a
+    # placeholder so the loop below retracts their signals too.
+    for key in proxy:
+        if key not in namespace:
+            namespace[key] = snapshot.namespace.get(key)
     for key in [key for key in namespace if key not in snapshot.namespace and key != "_ReactiveModule__load"]:
         # A name the failed load bound that did not exist before it. Which mapping learned about it
         # decides how it comes back out. `__load` runs `exec(code, namespace, proxy)`: module-level
@@ -412,7 +479,7 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
     # edit went unobserved. `_recover_watcher` is a no-op when the watcher is healthy.
     recovery = _recover_watcher()
     with _STATE_LOCK:
-        watcher_failed = _WATCHER_FAILED
+        watcher_failed = _watcher_needs_recovery()
         restarts = _WATCHER_RESTARTS
 
     def result(*, hmr_available: bool = True, **extra: Any) -> dict[str, Any]:
@@ -426,7 +493,7 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
     if _recovery_exhausted(watcher_failed=watcher_failed, restarts=restarts):
         event("publication_refused", reason="watcher_recovery_exhausted", restarts=restarts)
         return result(hmr_available=False)
-    if active_scopes() and not force:
+    if active_scopes():
         event("publication_deferred", reason="active_requests")
         return result(deferred=True)
 
@@ -467,7 +534,10 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
                         settled.add(path)
                         continue
                     if path.suffix == ".py":
-                        ok, error = syntax_preflight(path)
+                        try:
+                            ok, error = syntax_preflight(path)
+                        except OSError:
+                            continue
                         if not ok:
                             rejected.append({**record, "error": error})
                             settled.add(path)
@@ -485,11 +555,10 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
                         continue
                     load = _load_handle(module)
                     # Snapshot namespace and private state BEFORE any invalidation, so rollback can restore the pre-transaction state.
-                    snapshot = _snapshot_module_state(module)
-                    dependents_snapshots: list[tuple[object, _ModuleSnapshot]] = []
+                    snapshots = [(module, _snapshot_module_state(module))]
                     for name in _MANIFEST.forced_dependents.get(rel, ()):
                         if dependent := by_name.get(name):
-                            dependents_snapshots.append((dependent, _snapshot_module_state(dependent)))
+                            snapshots.append((dependent, _snapshot_module_state(dependent)))
                     try:
                         load.invalidate()
                         load()
@@ -504,34 +573,21 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
                             dependent_load()
                             forced_dependents_reexecuted.append(name)
                         published.append({**record, "mode": "eager", "dirty_dependents": dirty_dependents, "forced_dependents_reexecuted": forced_dependents_reexecuted})
-                        settled.add(path)
-                        # This item re-executed these modules successfully, so an earlier item's rollback
-                        # of them no longer describes their state and must not be re-applied after the flush.
-                        rolled_back.pop(module, None)
-                        for name in forced_dependents_reexecuted:
-                            if (reexecuted := by_name.get(name)) is not None:
-                                rolled_back.pop(reexecuted, None)
                     except Exception as exc:
-                        # Target or forced dependent load failed: rollback all affected modules to their pre-transaction state.
-                        _restore_module_state(module, snapshot)
-                        rolled_back[module] = snapshot.dirty
-                        for dependent, dep_snapshot in dependents_snapshots:
-                            _restore_module_state(dependent, dep_snapshot)
-                            rolled_back[dependent] = dep_snapshot.dirty
-                        rejected.append({**record, "error": f"{type(exc).__name__}: {exc}"})
-                        settled.add(path)
-        except BaseException:
-            # A raising pre-hook aborts before any item is looked at, and these items were already
-            # drained out of `_PENDING`. Nothing on disk will re-announce them -- the file is not
-            # touched again and no new watcher event fires -- so an undecided item must go back on
-            # the queue or the edit is lost for the lifetime of the process.
-            with _STATE_LOCK:
-                for path, record in items:
-                    if path not in settled:
-                        # `setdefault`: a watcher record queued since the drain describes the file
-                        # as it is now, and must not be replaced by this older one.
-                        _PENDING.setdefault(path, record)
-            raise
+                        if isinstance(exc, OSError) and _is_source_read_error(exc, load):
+                            continue
+                        rejected.append({**record, "error": _format_reload_error(exc)})
+                    else:
+                        # A successful reload supersedes any earlier rollback in this batch.
+                        for reexecuted, _ in snapshots:
+                            rolled_back.pop(reexecuted, None)
+                        snapshots.clear()
+                    finally:
+                        # Restore even on interruption, without catching or suppressing it.
+                        for affected, snapshot in snapshots:
+                            _restore_module_state(affected, snapshot)
+                            rolled_back[affected] = snapshot.dirty
+                    settled.add(path)
         finally:
             # The batch flush re-marks subscribers of reverted names dirty. A module rolled back to
             # a good state but left dirty will re-execute the still-broken file on the next attribute
@@ -542,7 +598,11 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
             # even if it reverts before the watcher debounces or the candidate was rejected.
             with _STATE_LOCK:
                 for path, record in items:
-                    if path not in settled or path in _PENDING:
+                    if path in _PENDING:
+                        continue
+                    if path not in settled:
+                        # A failed pre-hook or source read won't trigger another watcher event.
+                        _PENDING[path] = record
                         continue
                     try:
                         digest = sha256(path)
@@ -559,7 +619,7 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
         event("published", **item)
     for item in rejected:
         event("rejected", **item)
-    return result(deferred=False, published=published, rejected=rejected)
+    return result(deferred=len(settled) < len(items), published=published, rejected=rejected)
 
 
 def manifest_source_root() -> Path | None:
@@ -571,7 +631,7 @@ def manifest_source_root() -> Path | None:
 def state() -> dict[str, Any]:
     with _STATE_LOCK:
         pending = list(_PENDING.values())
-        watcher_failed = _WATCHER_FAILED
+        watcher_failed = _watcher_needs_recovery()
         restarts = _WATCHER_RESTARTS
     thread = _WATCH_THREAD
     from .telemetry import snapshot

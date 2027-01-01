@@ -61,7 +61,11 @@ def _register_actor_patch() -> None:
     pull torch and the whole model stack into every sub-pool at interpreter start, and
     would do so before HMR's meta path hook is in place for the rest of the tree.
     """
-    sys.meta_path.insert(0, _PostImportHook("xinference.core.model", _patch_actor))
+    # The chained sitecustomize may have imported the actor before we registered the finder.
+    if "xinference.core.model" in sys.modules:
+        _patch_actor()
+    else:
+        sys.meta_path.insert(0, _PostImportHook("xinference.core.model", _patch_actor))
 
 
 def _patch_actor() -> None:
@@ -104,7 +108,7 @@ def verify_live_source_root() -> Path:
             f"HMR is watching {configured} but this process imported xinference from {live}. "
             f"An edit under the watched tree would never reach this process. On the official image "
             f"the model sub-pool inherits the server's cwd and `-m` puts it on sys.path[0], so "
-            f"launch from {live} (or pass --hmr-source-root {live})."
+            f"launch from the configured source checkout at {configured}."
         )
     telemetry.event("live_source_root_verified", pid=os.getpid(), source_root=str(live))
     return live

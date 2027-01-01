@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -78,6 +79,9 @@ def sha256(path: Path) -> str:
 def validate_source_root(root: Path) -> Path:
     """A source root is only usable when it actually contains the verified target."""
     resolved = root.expanduser().resolve()
+    # ReactiveModuleFinder excludes installed packages and the active virtual environment even for explicit includes.
+    if {"site-packages", "dist-packages"}.intersection(resolved.parts) or ((venv := os.getenv("VIRTUAL_ENV")) and resolved.is_relative_to(Path(venv).resolve())):
+        raise ScopeError(f"HMR cannot watch {resolved}; pass --hmr-source-root pointing to a source checkout outside the Python environment")
     missing = [relative for relative in REACTIVE_PATHS if not (resolved / relative).is_file()]
     if missing:
         raise ScopeError(f"source root {resolved} is missing files this runtime must watch: {', '.join(missing)}; pass --hmr-source-root pointing at an Xinference source tree")
@@ -192,6 +196,6 @@ def syntax_preflight(path: Path) -> tuple[bool, str | None]:
     """Compile as the loader does. ast.parse alone accepts a top-level return."""
     try:
         compile(path.read_text(encoding="utf-8"), str(path), "exec", dont_inherit=True)
-    except (OSError, SyntaxError, UnicodeError, ValueError) as exc:
+    except (SyntaxError, UnicodeError, ValueError) as exc:
         return False, f"{type(exc).__name__}: {exc}"
     return True, None

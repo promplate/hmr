@@ -12,7 +12,17 @@ process in the Xinference tree inherits this `PYTHONPATH`, so the role gate, not
 environment, is what scopes the injection.
 """
 
-from xinference_hmr.shim import chain_to_next_sitecustomize, install_from_env
+import os
 
-chain_to_next_sitecustomize(__file__)
-install_from_env()
+from xinference_hmr.shim import chain_to_next_sitecustomize, install_from_env, should_install
+
+try:
+    chain_to_next_sitecustomize(__file__)
+    install_from_env()
+except Exception as exc:
+    from xinference_hmr.runtime import is_model_pool_process
+
+    # CPython logs ordinary sitecustomize exceptions and continues with an unpatched actor.
+    if is_model_pool_process() and should_install(dict(os.environ)):
+        raise SystemExit(f"xinference-hmr: {exc}") from exc
+    raise
