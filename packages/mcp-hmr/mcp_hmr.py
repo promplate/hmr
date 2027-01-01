@@ -120,17 +120,17 @@ def _proxy():
 
 
 _targets: dict[Path, "_Target"] = {}
-_imports: dict[str, ModuleSpec] = {}
+_imports: dict[str, "_Target"] = {}
 _finders = set()
 
 
-def _unload(name, spec):
+def _unload(name, entry):
     from reactivity.hmr.core import ReactiveModule
 
     source = sys.modules.get(name)
-    if source is None or getattr(source, "__spec__", None) is not spec:
+    if source is None or source is not entry.source:
         return
-    if name == spec.name:
+    if name == entry.spec.name:
         source._ReactiveModule__load.dispose()  # noqa: SLF001
     del sys.modules[name]
     parent, _, child = name.rpartition(".")
@@ -150,16 +150,19 @@ class _Target(Loader):
     # Only alias running targets. Ordinary imports can share a file but have different packages.
     users = 0
 
-    def __init__(self, path, source):
+    def __init__(self, path, spec, source=None):
         self.path = path
         self.source = source
-        self.spec = source.__spec__
-        self.aliases: set[str] = set()
-        _targets[path] = self
+        self.spec = spec
 
     def create_module(self, spec):
-        self.aliases.add(spec.name)
-        if spec.submodule_search_locations is not None and spec.origin:
+        if self.source is None:
+            from reactivity.hmr.core import _loader
+
+            # Capture the actual module before its code can replace sys.modules[name].
+            spec.loader = _loader
+            self.source = _loader.create_module(spec)
+        elif spec.submodule_search_locations is not None and spec.origin:
             spec.submodule_search_locations[:] = [str(Path(spec.origin).parent)]
         return self.source
 
@@ -168,15 +171,13 @@ class _Target(Loader):
 
     def release(self):
         self.users -= 1
-        if not self.users and not self.aliases:
+        if not self.users and self not in _imports.values():
             self.close()
 
     def close(self):
         del _targets[self.path]
         if self.spec.name == str(self.path):
-            self.aliases.add(self.spec.name)
-        for name in self.aliases:
-            _unload(name, self.spec)
+            _unload(self.spec.name, self)
 
 
 def _unwatch(finder):
@@ -197,24 +198,26 @@ def _load(module, rollback):
         source = import_module(module)
         if not isinstance(source, ReactiveModule) or not source.__file__:
             return source, None
-        path = Path(source.__file__)
-    path = path.resolve()
+        cached = _imports.get(module)
+        path = cached.path if cached and cached.source is source else Path(source.__file__).resolve()
+    else:
+        path = path.resolve()
     if entry := _targets.get(path):
         return entry.source, entry
 
     # A running server may have imported this file before it became a target.
-    if source is None and (live := ReactiveModule.instances.get(path)) and _imports.get(live.__name__) is live.__spec__ and sys.modules.get(live.__name__) is live:
+    if source is None and (live := ReactiveModule.instances.get(path)) and (known := _imports.get(live.__name__)) and known.source is live and sys.modules.get(live.__name__) is live:
         source = live
     new = source is None
     if source is None:
         key = str(path)
         sys.modules[key] = source = module_from_spec(ModuleSpec(key, _loader, origin=key))
-    elif source.__file__ != str(path) and (spec := _imports.get(source.__name__)) is not None and spec is source.__spec__:
+    elif source.__file__ != str(path) and (known := _imports.get(source.__name__)) and known.source is source:
         # on_dispose resolves __file__ from module globals. Pin only promoted helpers.
         object.__setattr__(source, "_ReactiveModule__file", path)
         object.__setattr__(source, "__file__", str(path))
-        vars(source)["__file__"] = spec.origin = str(path)
-    entry = _Target(path, source)
+        vars(source)["__file__"] = known.spec.origin = str(path)
+    _targets[path] = entry = _Target(path, source.__spec__, source)
     # Roll back the target with its imports even if only the attribute lookup fails.
     rollback.callback(entry.close)
     if new:
@@ -260,12 +263,9 @@ async def mcp_server(target: str):
             spec = find(fullname, path, target)
             if spec and spec.origin:
                 origin = Path(spec.origin).resolve()
-                if active := _targets.get(origin):
-                    spec.loader = active
-                else:
-                    if fullname == module:
-                        spec.origin = str(origin)
-                    imports[fullname] = spec
+                if fullname == module:
+                    spec.origin = str(origin)
+                imports[fullname] = spec.loader = _targets.get(origin) or _Target(origin, spec)
             return spec
 
         finder.find_spec = resolve
