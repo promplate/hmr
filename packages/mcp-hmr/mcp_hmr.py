@@ -101,6 +101,7 @@ async def mcp_server(target: str):
     from reactivity.hmr import fs
     from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, ReactiveModule, _loader
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks, on_dispose
+    from reactivity.primitives import BaseDerived, Derived
 
     module, attr = target.rsplit(":", 1)
     base_app, update = _proxy()
@@ -129,10 +130,15 @@ async def mcp_server(target: str):
 
         def load(self, files=()):
             with self.error_filter:
-                # Keep the entry lazy until all changed dependencies have been invalidated.
+                # The failed entry has no active effect, so propagate invalidation through its re-exports first.
+                affected = set()
+                signals = {fs.fs_signals[path] for path in files}
+                while signals:
+                    signal = signals.pop()
+                    affected.add(signal)
+                    signals.update(s for s in signal.subscribers - affected if isinstance(s, BaseDerived))
                 with HMR_CONTEXT.batch():
-                    for path in files:
-                        fs.notify(path)
+                    HMR_CONTEXT.schedule_callbacks(s for s in affected if isinstance(s, Derived))
                 if isinstance(source, ReactiveModule):
                     _loader.exec_module(source)
                 if self.waiting:  # Syntax errors leave the failed module's namespace untouched.
