@@ -63,7 +63,7 @@ def next_sitecustomize(shim_file: str, path: list[str] | None = None) -> Path | 
         candidate = Path(entry).resolve()
         if candidate == shim_dir:
             continue
-        for target in (candidate / "sitecustomize.py", candidate / "sitecustomize" / "__init__.py"):
+        for target in (candidate / "sitecustomize" / "__init__.py", candidate / "sitecustomize.py"):
             if target.is_file():
                 return target
     return None

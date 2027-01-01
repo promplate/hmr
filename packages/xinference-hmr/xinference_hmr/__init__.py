@@ -225,9 +225,8 @@ def build_env(options: dict[str, str], base: dict[str, str]) -> dict[str, str]:
         raise UsageError(f"source root {resolved} does not exist")
     env["HMR_XINFERENCE_SOURCE_ROOT"] = str(resolved)
     env["HMR_XINFERENCE_ENABLE"] = "1"
-    shim = str(SHIM_DIR)
-    existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = shim if not existing else existing if any(_same_path(entry, SHIM_DIR) for entry in existing.split(os.pathsep)) else f"{shim}{os.pathsep}{existing}"
+    entries = env["PYTHONPATH"].split(os.pathsep) if env.get("PYTHONPATH") else []
+    env["PYTHONPATH"] = os.pathsep.join([str(SHIM_DIR), *(entry for entry in entries if not _same_path(entry, SHIM_DIR))])
     return env
 
 
