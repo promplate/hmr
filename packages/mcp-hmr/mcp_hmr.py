@@ -14,6 +14,10 @@ __all__ = "mcp_server", "run_with_hmr"
 
 
 def _notifier(app):
+    from logging import getLogger
+
+    from anyio import BrokenResourceError, ClosedResourceError
+
     server = app._mcp_server  # noqa: SLF001
     if not hasattr(app, "notify_tools_changed"):  # FastMCP < 4.2.5
         # Older stdio runners override FastMCP's defaults to advertise only tool changes.
@@ -34,21 +38,29 @@ def _notifier(app):
 
         server.add_notification_handler("notifications/initialized", NotificationParams, initialized)
     else:
+        from mcp.types import InitializedNotification
+
         handle = server._handle_message  # noqa: SLF001
 
         async def track(message, session, *args, **kwargs):
-            connections.add(session)
-            return await handle(message, session, *args, **kwargs)
+            result = await handle(message, session, *args, **kwargs)
+            if isinstance(getattr(message, "root", None), InitializedNotification):
+                connections.add(session)
+            return result
 
         server._handle_message = track  # noqa: SLF001
 
     async def send(connection):
-        await connection.send_tool_list_changed()
-        await connection.send_resource_list_changed()
-        await connection.send_prompt_list_changed()
+        for send_change in (connection.send_tool_list_changed, connection.send_resource_list_changed, connection.send_prompt_list_changed):
+            try:
+                await send_change()
+            except (BrokenResourceError, ClosedResourceError):
+                return
+            except Exception:
+                getLogger(__name__).exception("MCP notification failed in %s", send_change.__name__)
 
     async def notify():
-        await gather(*(send(c) for c in connections), return_exceptions=True)
+        await gather(*(send(c) for c in connections))
 
     return notify
 
@@ -76,7 +88,30 @@ def _proxy():
             nonlocal client
             client = ProxyClient(app)
 
-    return base, update
+    if (cache := getattr(base._mcp_server, "_tool_cache", None)) is None:  # noqa: SLF001
+        return base, update
+
+    from fastmcp.server.middleware import Middleware
+
+    class CurrentTools(Middleware):
+        generation = 0
+
+        def replace(self, app):
+            update(app)
+            self.generation += 1
+            cache.clear()
+
+        async def on_list_tools(self, context, call_next):
+            # Finish against the current target before SDK 1.x caches the result.
+            while True:
+                started = self.generation
+                tools = await call_next(context)
+                if started == self.generation:
+                    return tools
+
+    guard = CurrentTools()
+    base.add_middleware(guard)
+    return base, guard.replace
 
 
 class _FileSpec(ModuleSpec):
@@ -104,8 +139,6 @@ async def mcp_server(target: str):
     def refresh():
         with nullcontext() if starting else reloader.error_filter:
             update(getattr(source, attr))
-            # SDK 1.x may validate a call against the last tools/list before it reaches the proxy.
-            getattr(base_app._mcp_server, "_tool_cache", {}).clear()  # noqa: SLF001
             # Newer edits supersede all three notifications, even if a previous send is blocked.
             pending.close()
             pending.callback(tasks.create_task(notify()).cancel)
@@ -150,12 +183,21 @@ async def run_with_hmr(target: str, log_level: str | None = None, transport="std
     async with mcp_server(target) as mcp:
         match transport:
             case "stdio":
-                # FastMCP 2.12 lacks log_level on stdio and json_response on HTTP.
-                options = {"log_level": log_level} if "log_level" in signature(mcp.run_stdio_async).parameters else {}
-                await mcp.run_stdio_async(show_banner=False, **options)
+                if "log_level" in signature(mcp.run_stdio_async).parameters:
+                    await mcp.run_stdio_async(show_banner=False, log_level=log_level)
+                else:  # Early FastMCP 2.12 releases lack the log_level option.
+                    from logging import getLogger
+
+                    with ExitStack() as stack:
+                        if log_level:
+                            logger = getLogger("FastMCP")
+                            stack.callback(logger.setLevel, logger.level)
+                            logger.setLevel(log_level.upper())
+                        await mcp.run_stdio_async(show_banner=False)
             case "http" | "streamable-http":
-                if "json_response" not in signature(mcp.run_http_async).parameters:
-                    kwargs.pop("json_response", None)
+                # FastMCP 2.12 reads json_response from the server settings.
+                if "json_response" not in signature(mcp.run_http_async).parameters and (json_response := kwargs.pop("json_response", None)) is not None:
+                    mcp.settings.json_response = json_response
                 await mcp.run_http_async(log_level=log_level, **kwargs)
             case "sse":
                 # for older FastMCP versions
