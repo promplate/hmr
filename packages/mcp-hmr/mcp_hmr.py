@@ -128,7 +128,7 @@ def _unload(name, spec):
     from reactivity.hmr.core import ReactiveModule
 
     source = sys.modules.get(name)
-    if source is None or source.__spec__ is not spec:
+    if source is None or getattr(source, "__spec__", None) is not spec:
         return
     if name == spec.name:
         source._ReactiveModule__load.dispose()  # noqa: SLF001
