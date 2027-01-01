@@ -138,7 +138,7 @@ def _unload(name, entry):
     if source is None:
         return
     # Failed imports and replacements can remove the original module before cleanup.
-    if name == entry.spec.name:
+    if entry.loader is not None:
         _dispose(source)
     if sys.modules.get(name) is not source:
         return
@@ -160,6 +160,7 @@ def _clear_imports(imports):
 class _Target(Loader):
     # Only alias running targets. Ordinary imports can share a file but have different packages.
     users = 0
+    previous: dict | None = None
 
     def __init__(self, path, spec, source=None):
         self.path = path
@@ -205,8 +206,11 @@ class _Target(Loader):
 
     def close(self):
         del _targets[self.path]
-        if self.spec.name == str(self.path):
-            _unload(self.spec.name, self)
+        if self.previous is not None:
+            _dispose(self.source)
+            if sys.modules.get(key := str(self.path)) is self.source:
+                del sys.modules[key]
+                sys.modules.update(self.previous)
 
 
 def _unwatch(finder):
@@ -237,14 +241,16 @@ def _load(module, rollback):
     # A running server may have imported this file before it became a target.
     if source is None and (live := ReactiveModule.instances.get(path)) and (known := _imports.get(live.__name__)) and known.source is live and sys.modules.get(live.__name__) is live:
         source = live
+    key = str(path)
     new = source is None
     if source is None:
-        key = str(path)
-        sys.modules[key] = source = module_from_spec(ModuleSpec(key, _loader, origin=key))
+        source = module_from_spec(ModuleSpec(key, _loader, origin=key))
     _targets[path] = entry = _Target(path, source.__spec__, source)
     # Roll back the target with its imports even if only the attribute lookup fails.
     rollback.callback(entry.close)
     if new:
+        entry.previous = {key: sys.modules[key]} if key in sys.modules else {}
+        sys.modules[key] = source
         _loader.exec_module(source)
     return entry.source, entry
 
