@@ -149,12 +149,15 @@ def _unload(name, entry):
     # Failed imports and replacements can remove the original module before cleanup.
     if entry.loader is not None:
         _dispose(source)
-    if sys.modules.get(name) is not source:
-        return
-    del sys.modules[name]
+    if sys.modules.get(name) is source:
+        del sys.modules[name]
     parent, _, child = name.rpartition(".")
     package = sys.modules.get(parent)
     if isinstance(namespace := getattr(package, "__dict__", None), dict) and namespace.get(child) is source:
+        # A host can evict or replace a child without updating the parent package.
+        if (replacement := sys.modules.get(name)) is not None:
+            namespace[child] = replacement
+            return
         del namespace[child]
         if isinstance(package, ReactiveModule):
             # Clearing the signal through normal deletion can reimport a file during teardown.
