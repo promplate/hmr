@@ -1,8 +1,7 @@
 import sys
 from asyncio import TaskGroup, gather
-from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, nullcontext
+from contextlib import ExitStack, asynccontextmanager
 from importlib import import_module
-from importlib.abc import Loader
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec, module_from_spec
 from inspect import signature
@@ -135,111 +134,65 @@ def _proxy():
     return base, replace
 
 
-class _AliasLoader(Loader):
-    # HMR tracks one module per path, whether loaded by name or by mcp_server.
-    def __init__(self, source):
-        self.source = source
-        self.spec = source.__spec__
+def mcp_server(target: str):
+    module, attr = target.rsplit(":", 1)
 
-    def create_module(self, spec):
-        if isinstance(self.spec, _FileSpec):
-            self.spec.aliases.add(spec.name)
-        return self.source
-
-    def exec_module(self, module):
-        module.__spec__ = self.spec  # importlib temporarily assigned the alias spec.
-
-
-class _FileSpec(ModuleSpec):
-    users = 0
-    aliases: set[str]
-
-    def release(self, source):
-        self.users -= 1
-        if not self.users:
-            # The file watcher otherwise keeps the module alive through its subscriptions.
-            source._ReactiveModule__load.dispose()  # noqa: SLF001
-            for name in self.aliases:
-                if sys.modules.get(name) is source:
-                    del sys.modules[name]
-                parent, _, child = name.rpartition(".")
-                if (package := sys.modules.get(parent)) and vars(package).get(child) is source:
-                    del vars(package)[child]
-
-
-@asynccontextmanager
-async def mcp_server(target: str):
-    from reactivity.hmr import fs
-    from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, ReactiveModule, _loader
+    from reactivity import async_effect, derived
+    from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, _loader
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
 
-    module, attr = target.rsplit(":", 1)
     base_app, update = _proxy()
     notify = _notifier(base_app)
+    pending = ExitStack()
 
-    def refresh():
-        with nullcontext() if starting else reloader.error_filter:
-            update(getattr(source, attr))
-            # Newer edits supersede all three notifications, even if a previous send is blocked.
+    if Path(module).is_file():  # module:attr
+
+        @derived(context=HMR_CONTEXT)
+        def get_app():
+            if (mod := sys.modules.get("server_module")) is None:
+                sys.modules["server_module"] = mod = module_from_spec(ModuleSpec("server_module", _loader, origin=module))
+            return getattr(mod, attr)
+
+    else:  # path:attr
+
+        @derived(context=HMR_CONTEXT)
+        def get_app():
+            return getattr(import_module(module), attr)
+
+    tg: TaskGroup = ...  # type: ignore
+
+    @async_effect(context=HMR_CONTEXT, call_immediately=False)
+    async def main():
+        update(get_app())
+        # Newer edits supersede all three notifications, even if a previous send is blocked.
+        pending.close()
+        pending.callback(tg.create_task(notify()).cancel)
+
+    class Reloader(AsyncReloader):
+        def __init__(self):
+            super().__init__(".")
+            self.error_filter.exclude_filenames.add(__file__)
+
+        async def __aenter__(self):
+            call_pre_reload_hooks()
+            try:
+                await main()
+            finally:
+                call_post_reload_hooks()
+                tg.create_task(self.start_watching())
+
+        async def __aexit__(self, *_):
+            self.stop_watching()
+            main.dispose()
             pending.close()
-            pending.callback(tasks.create_task(notify()).cancel)
 
-    async with AsyncExitStack() as stack:
-        filters = getattr(fs, "_filters", [])
-        filter_count = len(filters)
-        reloader = AsyncReloader(".")
-        stack.callback(sys.meta_path.remove, finder := sys.meta_path[0])  # AsyncReloader installs a finder but does not remove it.
-        # hmr >= 0.7.3 also appends a filesystem filter that retains the finder.
-        if len(filters) == filter_count + 1:
-            stack.callback(filters.remove, filters[filter_count])
-        reloader.error_filter.exclude_filenames.add(__file__)
+    @asynccontextmanager
+    async def _():
+        nonlocal tg
+        async with TaskGroup() as tg, Reloader():
+            yield base_app
 
-        # Reuse the target while letting Python bind the alias on its parent package.
-        find = finder.find_spec
-
-        def loaded(path):
-            source = ReactiveModule.instances.get(path)
-            return source if source and sys.modules.get(source.__name__) is source else None
-
-        def resolve(fullname, path, target=None):
-            spec = find(fullname, path, target)
-            if spec and spec.origin and (active := loaded(Path(spec.origin).resolve())):
-                spec.loader = _AliasLoader(active)
-            return spec
-
-        finder.find_spec = resolve
-        call_pre_reload_hooks()
-        try:
-            path = Path(module)
-            if path.is_file():  # noqa: ASYNC240
-                # Match HMR's resolved path so aliases share one reactive module.
-                path = path.resolve()  # noqa: ASYNC240
-                if (source := loaded(path)) is None:
-                    key = str(path)
-                    sys.modules[key] = source = module_from_spec(_FileSpec(key, _loader, origin=key))
-            else:
-                source = sys.modules.get(module) or import_module(module)
-
-            if isinstance(spec := source.__spec__, _FileSpec):
-                spec.users += 1
-                stack.callback(spec.release, source)
-                if spec.users == 1:
-                    spec.aliases = {spec.name}
-                    _loader.exec_module(source)
-
-            tasks = await stack.enter_async_context(TaskGroup())
-            pending = stack.enter_context(ExitStack())
-            reload_app = stack.enter_context(HMR_CONTEXT.effect(refresh, call_immediately=False))
-            # Before hmr 0.7.4, effects run outside the reloader's error filter.
-            starting = True
-            reload_app()
-            starting = False
-        finally:
-            call_post_reload_hooks()
-
-        tasks.create_task(reloader.start_watching())
-        stack.callback(reloader.stop_watching)
-        yield base_app
+    return _()
 
 
 async def run_with_hmr(target: str, log_level: str | None = None, transport="stdio", **kwargs):
