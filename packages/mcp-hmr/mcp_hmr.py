@@ -181,15 +181,14 @@ class _Target(Loader):
     users = 0
     previous: dict | None = None
 
-    def __init__(self, path, spec, source=None):
+    def __init__(self, path, spec, source, record):
         self.path = path
         self.source = source
-        self.record = None
+        self.record = record
         self.spec = spec
         self.loader = spec.loader if source is None else None
 
     def create_module(self, spec):
-        record, spec.loader_state = spec.loader_state, None
         locations = spec.submodule_search_locations
         # The target or the destination of a symlink can change after find_spec().
         assert spec.origin is not None
@@ -198,7 +197,7 @@ class _Target(Loader):
             if locations is not None and not locations:
                 locations[:] = [str(Path(spec.origin).parent)]
             self.spec, self.loader = alias.spec, None
-            record((spec.name, alias))
+            self.record((spec.name, alias))
             return alias.source
 
         # HMR derives __path__ from the origin, which can be a symlinked __init__.py.
@@ -208,10 +207,9 @@ class _Target(Loader):
         if locations is not None and package_dir:
             self.source.__path__[:] = locations[:] = [package_dir]
         # LazyLoader can load the reactive namespace without calling our exec_module.
-        if isinstance(spec.loader, LazyLoader):
-            record((spec.name, self))
-        else:
-            self.record = record
+        self.lazy = isinstance(spec.loader, LazyLoader)
+        if self.lazy:
+            self.record((spec.name, self))
         return self.source
 
     def exec_module(self, module):
@@ -219,14 +217,15 @@ class _Target(Loader):
             module.__spec__ = self.spec  # importlib temporarily assigned the alias spec.
             return
 
-        self.spec.loader = self.loader
         try:
             self.loader.exec_module(module)
         except BaseException:
             # A retry can replace this entry before the last server exits.
             _dispose(module)
             raise
-        if self.record is not None:
+        # A failed import can be retried with the same spec.
+        self.spec.loader = self.loader
+        if not self.lazy:
             self.record((self.spec.name, self))
 
     def acquire(self):
@@ -286,7 +285,7 @@ def _load(module, rollback):
     new = source is None
     if source is None:
         source = module_from_spec(_FileSpec(key, _loader, origin=key))
-    _targets.append(entry := _Target(path, source.__spec__, source))
+    _targets.append(entry := _Target(path, source.__spec__, source, None))
     # Roll back the target with its imports even if only the attribute lookup fails.
     rollback.callback(entry.close)
     if new:
@@ -340,11 +339,6 @@ async def mcp_server(target: str):
         imports = []
         owner = ref(finder)
 
-        def record(item):
-            # Deferred imports belong to the shared dependencies until the last server exits.
-            if imports is _imports or owner() in _finders:
-                imports.append(item)
-
         def resolve(fullname, path, target=None):
             spec = find(fullname, path, target)
             if spec and spec.origin:
@@ -353,9 +347,16 @@ async def mcp_server(target: str):
                     if spec.submodule_search_locations is not None:
                         spec.submodule_search_locations[:] = [str(file.parent.resolve())]
                     spec.origin = str(file.resolve())
-                spec.loader = _Target(file, spec)
-                # A spec found during startup may be loaded after we switch to the shared list.
-                spec.loader_state = record
+                shared = imports is not _imports  # Specs saved by startup imports can outlive their first server.
+
+                def record(item):
+                    if owner() in _finders or (shared and imports is _imports):
+                        imports.append(item)
+                    elif item[1] in _targets:
+                        # A spec from a previous run may alias a current target.
+                        _imports.append(item)
+
+                spec.loader = _Target(file, spec, None, record)
             return spec
 
         finder.find_spec = resolve
