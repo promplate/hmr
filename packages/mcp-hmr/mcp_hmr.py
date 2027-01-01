@@ -194,9 +194,14 @@ def _load(module, stack):
         sys.modules[key] = source = module_from_spec(ModuleSpec(key, _loader, origin=key))
     entry = entry or _Target(path, source)
     entry.users += 1
-    stack.callback(entry.release)
     if new:
-        _loader.exec_module(entry.source)
+        try:
+            _loader.exec_module(entry.source)
+        except BaseException:
+            # Imports can create aliases before failing. Never reuse a partial module.
+            entry.close()
+            raise
+    stack.callback(entry.release)
     return entry.source
 
 
