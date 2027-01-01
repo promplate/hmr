@@ -1,4 +1,6 @@
 import sys
+from asyncio import gather
+from contextlib import ExitStack
 from importlib import import_module
 from importlib.machinery import ModuleSpec
 from importlib.util import find_spec, module_from_spec
@@ -10,34 +12,56 @@ __version__ = "0.0.3.5"
 __all__ = "mcp_server", "run_with_hmr"
 
 
-active_sessions = WeakSet()
+def _notifier(app):
+    from logging import getLogger
 
+    from anyio import BrokenResourceError, ClosedResourceError
 
-_pending_patches = 0
+    server = app._mcp_server  # noqa: SLF001
+    if not hasattr(app, "notify_tools_changed"):  # FastMCP < 4.2.5
+        # Older stdio runners override FastMCP's defaults to advertise only tool changes.
+        initialize = server.create_initialization_options
 
+        def advertise(notification_options=None, *args, **kwargs):  # noqa: ARG001
+            return initialize(None, *args, **kwargs)
 
-def patch_session_init():
-    global _pending_patches
-    _pending_patches += 1
+        server.create_initialization_options = advertise
 
-    from mcp.server.session import ServerSession
+    connections = WeakSet()
+    if hasattr(server, "add_notification_handler"):  # mcp 2.x
+        from mcp.types import NotificationParams
 
-    original_session_init = ServerSession.__init__
+        async def initialized(ctx, _params):
+            # On mcp 2.x the session expires after each request, but the connection survives it.
+            connections.add(ctx.session._connection)  # noqa: SLF001
 
-    def _capture_session_init(self: ServerSession, *args, **kwargs):
-        original_session_init(self, *args, **kwargs)
-        active_sessions.add(self)
-        global _pending_patches
-        _pending_patches -= 1
-        unpatch()
+        server.add_notification_handler("notifications/initialized", NotificationParams, initialized)
+    else:
+        from mcp.types import InitializedNotification
 
-    ServerSession.__init__ = _capture_session_init
+        handle = server._handle_message  # noqa: SLF001
 
-    def unpatch():
-        if _pending_patches < 1:
-            ServerSession.__init__ = original_session_init
+        async def track(message, session, *args, **kwargs):
+            result = await handle(message, session, *args, **kwargs)
+            if isinstance(getattr(message, "root", None), InitializedNotification):
+                connections.add(session)
+            return result
 
-    return unpatch
+        server._handle_message = track  # noqa: SLF001
+
+    async def send(connection):
+        for send_change in (connection.send_tool_list_changed, connection.send_resource_list_changed, connection.send_prompt_list_changed):
+            try:
+                await send_change()
+            except (BrokenResourceError, ClosedResourceError):
+                return
+            except Exception:
+                getLogger(__name__).exception("MCP notification failed in %s", send_change.__name__)
+
+    async def notify():
+        await gather(*(send(c) for c in connections))
+
+    return notify
 
 
 def mcp_server(target: str):
@@ -49,23 +73,13 @@ def mcp_server(target: str):
     import mcp.server
     from fastmcp import FastMCP
     from fastmcp.server.proxy import ProxyClient
-    from mcp.server.session import ServerSession
     from reactivity import async_effect, derived
     from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, _loader
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
 
     base_app = FastMCP(name="proxy", include_fastmcp_meta=False)
-
-    original_run = base_app._mcp_server.run  # noqa: SLF001
-
-    async def run_with_patched_session(*args, **kwargs):
-        unpatch = patch_session_init()
-        try:
-            await original_run(*args, **kwargs)
-        finally:
-            unpatch()
-
-    base_app._mcp_server.run = run_with_patched_session  # noqa: SLF001
+    notify = _notifier(base_app)
+    pending = ExitStack()
 
     @contextmanager
     def mount(app: FastMCP | mcp.server.FastMCP):
@@ -88,19 +102,11 @@ def mcp_server(target: str):
     async def using(app: FastMCP | mcp.server.FastMCP, stop_event: Event, finish_event: Event):
         async with lock:
             with mount(app):
-                for session in active_sessions:
-                    tg.create_task(_notify_list_changed(session))
+                # Newer edits supersede all three notifications, even if a previous send is blocked.
+                pending.close()
+                pending.callback(tg.create_task(notify()).cancel)
                 await stop_event.wait()
                 finish_event.set()
-
-    async def _notify_list_changed(session: ServerSession):
-        try:
-            await session.send_tool_list_changed()
-            await session.send_resource_list_changed()
-            await session.send_prompt_list_changed()
-        except Exception as e:
-            with suppress(Exception):
-                await session.send_log_message("warning", e)
 
     if Path(module).is_file():  # module:attr
 
@@ -148,6 +154,7 @@ def mcp_server(target: str):
         async def __aexit__(self, *_):
             self.stop_watching()
             main.dispose()
+            pending.close()
             if stop_event:
                 stop_event.set()
 

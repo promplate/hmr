@@ -99,11 +99,7 @@ After each HMR remount, `mcp-hmr` automatically sends `list_changed` notificatio
 
 This matters because many MCP clients cache the initial lists they receive. Without these notifications, newly added or removed tools/resources/prompts may stay invisible until you fully restart the server.
 
-No extra setup is required when you use the `mcp-hmr` CLI, `mcp_server()`, or `run_with_hmr()`.
-
-> [!NOTE]
->
-> Internally, `mcp-hmr` temporarily patches `ServerSession.__init__` during FastMCP session initialization and restores it as soon as the managed session is captured. The Python MCP SDK does not expose a cleaner hook for tracking active sessions yet. If this causes conflicts in your setup, please open an [issue](https://github.com/promplate/hmr/issues/new?labels=mcp-hmr) and share the details.
+Clients using the initialization handshake receive these notifications automatically.
 
 > [!NOTE]
 >
