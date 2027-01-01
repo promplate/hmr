@@ -97,10 +97,12 @@ def _proxy():
 
 
 @asynccontextmanager
-async def mcp_server(target: str):
+async def mcp_server(target: str, *, _preloaded=None):
     from reactivity.hmr import fs
     from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader, ReactiveModule, _loader
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
+    from reactivity.hmr.utils import memos
+    from reactivity.primitives import Derived
 
     module, attr = target.rsplit(":", 1)
     base_app, update = _proxy()
@@ -114,12 +116,18 @@ async def mcp_server(target: str):
         pending.close()
         pending.callback(tasks.create_task(notify()).cancel)
 
-    def discard(mod):
+    def discard(path, mod):
         # A fresh import bypasses ReactiveModule's usual in-place disposal.
         for dispose in mod._ReactiveModule__hooks:  # noqa: SLF001
             with suppress(Exception):
                 dispose()
         mod._ReactiveModule__load.dispose()  # noqa: SLF001
+        # cache_across_reloads keys results by file and function name, even across fresh imports.
+        for key in list(memos):
+            if key[0] == path:
+                memo, _ = memos.pop(key)
+                if isinstance(memo, Derived):
+                    memo.dispose()
         name = mod.__name__
         if sys.modules.get(name) is mod:
             del sys.modules[name]
@@ -142,9 +150,9 @@ async def mcp_server(target: str):
             if not self.loaded:
                 # Python removes the failing import but keeps its dependencies. Only roll back modules created by this attempt.
                 reload_app.dispose()
-                for mod in ReactiveModule.instances.values():
+                for path, mod in ReactiveModule.instances.items():
                     if mod not in before:
-                        failed.callback(discard, mod)
+                        failed.callback(discard, path, mod)
             call_post_reload_hooks()
 
         def on_changes(self, files: set[Path]):
@@ -161,7 +169,7 @@ async def mcp_server(target: str):
         stack.callback(sys.meta_path.remove, sys.meta_path[0])  # AsyncReloader installs a finder but does not remove it.
         reloader.error_filter.exclude_filenames.add(__file__)
         call_pre_reload_hooks()
-        before = set(ReactiveModule.instances.values())
+        before = set(ReactiveModule.instances.values()) if _preloaded is None else _preloaded
         is_file = Path(module).is_file()  # noqa: ASYNC240
         if not is_file and module not in sys.modules and find_spec(module) is None:
             raise ModuleNotFoundError(f"No module named {module!r}", name=module)
@@ -176,8 +184,8 @@ async def mcp_server(target: str):
         yield base_app
 
 
-async def run_with_hmr(target: str, log_level: str | None = None, transport="stdio", **kwargs):
-    async with mcp_server(target) as mcp:
+async def run_with_hmr(target: str, log_level: str | None = None, transport="stdio", *, _preloaded=None, **kwargs):
+    async with mcp_server(target, _preloaded=_preloaded) as mcp:
         match transport:
             case "stdio":
                 # FastMCP 2.12 lacks log_level on stdio and json_response on HTTP.
@@ -252,9 +260,12 @@ def cli(argv: list[str] = sys.argv[1:]):
         sys.path.insert(0, str(file.parent))
     else:
         if "." in module_or_path:  # find_spec may cause implicit imports of parent packages
-            from reactivity.hmr.core import patch_meta_path
+            from reactivity.hmr.core import ReactiveModule, patch_meta_path
+            from reactivity.hmr.fs import setup_fs_audithook
 
+            kwargs["_preloaded"] = set(ReactiveModule.instances.values())
             patch_meta_path()
+            setup_fs_audithook()  # Track parent package reads on hmr 0.7.0–0.7.2.
 
         if find_spec(module_or_path) is None:
             parser.exit(1, f"The target '{module_or_path}' not found. Please provide a valid module name or a file path.")
