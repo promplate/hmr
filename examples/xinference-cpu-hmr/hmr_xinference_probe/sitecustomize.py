@@ -20,6 +20,8 @@ import time
 from importlib import import_module
 from pathlib import Path
 
+from xinference_hmr.runtime import is_model_pool_process
+
 RECORD_PATH = Path(os.getenv("HMR_XINFERENCE_PROBE_RECORD", "/probe/identity.jsonl"))
 TARGET_MODULE = "xinference.model.llm.transformers.utils"
 TARGET_FUNCTION = "batch_inference_one_step"
@@ -213,7 +215,5 @@ class _PostImportHook:
 # Gated on the same role check the package uses, so the probe records the model-owning
 # sub-pool and nothing else. Without this, the REST and supervisor processes would each
 # append their own "module_loaded: false" rows and dilute the evidence file.
-from xinference_hmr.runtime import is_model_pool_process  # noqa: E402 - intentionally late: only the model sub-pool may import the runtime
-
 if is_model_pool_process():
     sys.meta_path.insert(0, _PostImportHook("xinference.core.model", _install))
