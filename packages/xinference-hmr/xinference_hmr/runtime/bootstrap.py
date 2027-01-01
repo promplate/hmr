@@ -297,7 +297,6 @@ def _watch(ready: Future[list[str]]) -> None:
                 revision = _revision(watched)
                 if revision == revisions[watched] and watched not in notified:
                     continue
-                revisions[watched] = revision
                 if revision is None:
                     continue
                 path = watched.resolve()
@@ -311,6 +310,8 @@ def _watch(ready: Future[list[str]]) -> None:
                     digest = sha256(path)
                 except (ScopeError, OSError):
                     continue
+                # A transient read failure must leave this revision eligible for the next poll.
+                revisions[watched] = revision
                 observed.append((path, rel, digest))
             if not observed:
                 continue
