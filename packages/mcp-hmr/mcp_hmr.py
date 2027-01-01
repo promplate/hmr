@@ -298,10 +298,19 @@ async def mcp_server(target: str):
             pending.close()
             pending.callback(tasks.create_task(notify()).cancel)
 
+    class Reloader(AsyncReloader):
+        def on_changes(self, files):
+            # One file can feed multiple packages. The module index keeps only the last one.
+            call_pre_reload_hooks()
+            with self.error_filter, HMR_CONTEXT.batch():
+                for path in files:
+                    fs.notify(path)
+            call_post_reload_hooks()
+
     async with AsyncExitStack() as stack:
         filters = getattr(fs, "_filters", [])
         filter_count = len(filters)
-        reloader = AsyncReloader(".")
+        reloader = Reloader(".")
         _finders.add(finder := sys.meta_path[0])  # AsyncReloader leaves its finder installed on exit.
         stack.callback(_unwatch, finder)
         # hmr >= 0.7.3 also appends a filesystem filter that retains the finder.
