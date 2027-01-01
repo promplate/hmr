@@ -50,6 +50,8 @@ class ReleaseTests(TestCase):
         with patch.object(release, "ZipFile", return_value=wheel_metadata("mcp-hmr", "0.7.2")) as open_wheel:
             self.assertEqual(release.verified_wheel(dist, "mcp-hmr", "0.7.2"), wheel)
         open_wheel.assert_called_once_with(wheel)
+        with patch.object(release, "ZipFile", return_value=wheel_metadata("mcp-hmr", "0.7.3")), self.assertRaises(ValueError):
+            release.verified_wheel(dist, "mcp-hmr", "0.7.2")
 
     def test_selected_package_must_match_tag(self):
         with patch.object(release, "run") as command, self.assertRaises(ValueError):
