@@ -293,10 +293,10 @@ async def mcp_server(target: str):
             return spec
 
         finder.find_spec = resolve
-        call_pre_reload_hooks()
-        try:
-            with ExitStack() as rollback:
-                rollback.callback(_clear_imports, imports)
+        with ExitStack() as rollback:
+            rollback.callback(_clear_imports, imports)
+            call_pre_reload_hooks()
+            try:
                 source, entry = _load(module, rollback)
                 tasks = await stack.enter_async_context(TaskGroup())
                 pending = stack.enter_context(ExitStack())
@@ -304,15 +304,15 @@ async def mcp_server(target: str):
                 # Before hmr 0.7.4, effects run outside the reloader's error filter.
                 reload_app()
                 errors = reloader.error_filter
-                rollback.pop_all()
+            finally:
+                call_post_reload_hooks()
             if entry:
                 entry.acquire()
                 stack.callback(entry.release)
             # Cached imports bypass the finder, so all active servers share the same lifetime.
             _imports.update(imports)
             imports = _imports
-        finally:
-            call_post_reload_hooks()
+            rollback.pop_all()
 
         tasks.create_task(reloader.start_watching())
         stack.callback(reloader.stop_watching)
