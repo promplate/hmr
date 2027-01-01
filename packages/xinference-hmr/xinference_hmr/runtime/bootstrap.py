@@ -436,7 +436,7 @@ def sync_pending(*, force: bool = False) -> dict[str, Any]:
     if _recovery_exhausted(watcher_failed=watcher_failed, restarts=restarts):
         event("publication_refused", reason="watcher_recovery_exhausted", restarts=restarts)
         return result(hmr_available=False)
-    if active_scopes() and not force:
+    if active_scopes():
         event("publication_deferred", reason="active_requests")
         return result(deferred=True)
 

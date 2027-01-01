@@ -65,13 +65,10 @@ def install() -> bool:
         if not isinstance(method, str) or method in NON_REQUEST_METHODS or method.startswith("_"):
             return await original(self, message)
 
-        # No lock around this: the actor's own `self._lock` already serialises `__on_receive__`
-        # for every method without a no-lock hint, and `sync_pending` defers while
-        # `active_scopes()` is non-zero, which covers the streaming methods that return a
-        # generator and leave the lock before the response is finished.
+        # ModelActor is stateless. Check for overlapping requests before the first await.
         sync = sync_pending()
         telemetry.event("actor_boundary", method=method, pid=os.getpid(), sync=sync)
-        telemetry.scope_enter()
+        telemetry.scope_enter(self)
         try:
             return await original(self, message)
         finally:
