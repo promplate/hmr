@@ -53,5 +53,7 @@ async def subscribe():
         finally:
             heartbeat_future.cancel()
             requests[key].remove(queue)
+            if not requests[key]:
+                del requests[key]
 
     return StreamingResponse(event_generator(), 201, media_type="text/plain")
