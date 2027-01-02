@@ -389,18 +389,35 @@ class _Target(Loader):
             _dispose(module)
             raise
 
-    def acquire(self):
-        # Changing a helper's __file__ before successful startup can redirect a running tool.
+    def pin(self, rollback=None):
         source, path = self.source, self.path
-        if source is not None and source.__file__ != str(path) and _import_of(source):
+        if source is None or source.__file__ == str(path) or not _import_of(source):
+            return
+
+        def bind(file, spec):
             # on_dispose resolves __file__ from module globals.
-            object.__setattr__(source, "_ReactiveModule__file", path)
-            object.__setattr__(source, "__file__", str(path))
-            # Pin this module without redirecting future loads from the host's saved spec.
-            self.spec = copy(self.spec)
-            self.spec.origin = str(path)
-            object.__setattr__(source, "__spec__", self.spec)
-            vars(source).update(__file__=str(path), __spec__=self.spec)
+            self.spec = spec
+            object.__setattr__(source, "_ReactiveModule__file", file)
+            object.__setattr__(source, "__file__", str(file))
+            object.__setattr__(source, "__spec__", spec)
+            vars(source).update(__file__=str(file), __spec__=spec)
+
+        if rollback is not None:
+            # Restore the pending read as well as the helper's original path on failed startup.
+            original = source._ReactiveModule__file, self.spec  # noqa: SLF001
+
+            @rollback.callback
+            def restore():
+                bind(*original)
+                _computation(source).dirty = True
+
+        # Pin this module without redirecting future loads from the host's saved spec.
+        spec = copy(self.spec)
+        spec.origin = str(path)
+        bind(path, spec)
+
+    def acquire(self):
+        self.pin()
         self.users += 1
 
     def release(self):
@@ -473,6 +490,9 @@ def _load(module, rollback):
         sys.modules[key] = source
         entry.watch(source)
         _loader.exec_module(source)
+    elif _computation(source).dirty and source.__file__ and Path(source.__file__).resolve() != path:
+        # The first attribute lookup could otherwise reload a different file through a moved symlink.
+        entry.pin(rollback)
     return entry.source, entry
 
 
