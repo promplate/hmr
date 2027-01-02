@@ -150,7 +150,8 @@ def _import_of(source):
 
 def _pause(host):
     # Preserve the reactive graph without keeping the watcher subscribed between runs.
-    _hosts[host] = tuple(_computation(host).dependencies)
+    load = _computation(host)
+    _hosts[host] = load.dirty, tuple(load.dependencies)
     _dispose(host)
 
 
@@ -171,16 +172,17 @@ def _resume_hosts():
 
     readers = {}
     dirty = set()
-    for host, dependencies in _hosts.items():
+    for host, (pending, dependencies) in _hosts.items():
         if sys.modules.get(host.__name__) is not host:
             continue
+        _hosts[host] = None  # Only pause hosts that actually resumed.
         load = _computation(host)
         with HMR_CONTEXT.enter(load):
             for dep in dependencies:
                 dep.track()
                 readers.setdefault(dep, []).append(load)
         # Re-import on demand if a module or one of its exported names was retired.
-        if not _retired.isdisjoint(dependencies) or any(type(v) is type(host) and v in _retired for v in vars(host).values()):
+        if pending or not _retired.isdisjoint(dependencies) or any(type(v) is type(host) and v in _retired for v in vars(host).values()):
             dirty.add(load)
     # Follow re-exports through other cached host modules, regardless of import order.
     while dirty:
@@ -382,8 +384,9 @@ def _unwatch(finder):
     if not _finders:
         for target in tuple(_targets):
             target.close()
-        for host in _hosts:
-            _pause(host)
+        for host, paused in _hosts.items():
+            if paused is None:
+                _pause(host)
         _clear_imports(_imports)
         _imports = []
 
