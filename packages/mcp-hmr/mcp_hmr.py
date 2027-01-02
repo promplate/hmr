@@ -122,7 +122,7 @@ def _proxy():
 
 _targets: list["_Target"] = []
 _imports: list[tuple[str, "_Target"]] = []
-_finders = set()
+_finders = {}
 _hosts = WeakKeyDictionary()
 _retired = WeakSet()
 
@@ -155,13 +155,13 @@ def _pause(host):
     _dispose(host)
 
 
-def _scoped_filter(stack, factory):
+def _scoped_filter(stack, factory, *args):
     from reactivity.hmr import fs
 
     # hmr >= 0.7.3 appends a filesystem filter that retains the finder.
     filters = getattr(fs, "_filters", [])
     count = len(filters)
-    instance = factory(".")
+    instance = factory(*args)
     if len(filters) == count + 1:
         stack.callback(filters.remove, filters[count])
     return instance
@@ -255,8 +255,9 @@ class _Target(Loader):
     cached: bool | None = None
     previous: dict | None = None
 
-    def __init__(self, path, spec, source, record, active=None):
+    def __init__(self, path, spec, source, record, active=None, root=None):
         self.active = active
+        self.root = root
         self.path = path
         self.source = source
         self.record = record
@@ -287,9 +288,9 @@ class _Target(Loader):
             ReactiveModule.instances[path] = module
             try:
                 with ExitStack() as stack:
-                    # A saved spec can first run between sessions. Capture file reads without starting a watcher.
-                    if not _finders:
-                        _scoped_filter(stack, ReactiveModuleFinder)
+                    # A saved spec can first run after the host changes directories or starts watching another project.
+                    if self.root is not None and self.root not in _finders.values():
+                        _scoped_filter(stack, ReactiveModuleFinder, (self.root,))
                     recompute()
             except BaseException:
                 if self.record is _record_host:  # Lazy loads can bypass exec_module.
@@ -380,7 +381,7 @@ def _from_server():
 def _unwatch(finder):
     global _imports
     sys.meta_path.remove(finder)
-    _finders.remove(finder)
+    del _finders[finder]
     if not _finders:
         for target in tuple(_targets):
             target.close()
@@ -461,11 +462,13 @@ async def mcp_server(target: str):
             call_post_reload_hooks()
 
     async with AsyncExitStack() as stack:
-        if not _finders:
-            _resume_hosts()
-        reloader = _scoped_filter(stack, Reloader)
-        _finders.add(finder := sys.meta_path[0])  # AsyncReloader leaves its finder installed on exit.
+        root = str(Path.cwd())
+        reloader = _scoped_filter(stack, Reloader, ".")
+        finder = sys.meta_path[0]  # AsyncReloader leaves its finder installed on exit.
+        _finders[finder] = root
         stack.callback(_unwatch, finder)
+        if len(_finders) == 1:
+            _resume_hosts()
         reloader.error_filter.exclude_filenames.add(__file__)
 
         # Reuse the target while letting Python bind the alias on its parent package.
@@ -492,7 +495,7 @@ async def mcp_server(target: str):
                     else:
                         _record_host(item)
 
-                spec.loader = _Target(file, spec, None, record, active) if shared else _Target(file, spec, None, _record_host)
+                spec.loader = _Target(file, spec, None, record if shared else _record_host, active if shared else None, root)
             return spec
 
         finder.find_spec = resolve
