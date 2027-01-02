@@ -154,8 +154,19 @@ def _pause(host):
     _dispose(host)
 
 
-def _resume_hosts():
+def _scoped_filter(stack, factory):
     from reactivity.hmr import fs
+
+    # hmr >= 0.7.3 appends a filesystem filter that retains the finder.
+    filters = getattr(fs, "_filters", [])
+    count = len(filters)
+    instance = factory(".")
+    if len(filters) == count + 1:
+        stack.callback(filters.remove, filters[count])
+    return instance
+
+
+def _resume_hosts():
     from reactivity.hmr.core import HMR_CONTEXT
 
     readers = {}
@@ -165,8 +176,6 @@ def _resume_hosts():
             continue
         load = _computation(host)
         with HMR_CONTEXT.enter(load):
-            # A module loaded between sessions can have dependencies but no file subscription.
-            fs.track(host._ReactiveModule__file.resolve())  # noqa: SLF001
             for dep in dependencies:
                 dep.track()
                 readers.setdefault(dep, []).append(load)
@@ -259,7 +268,7 @@ class _Target(Loader):
         return self.active is not None and self.active()
 
     def watch(self, module):
-        from reactivity.hmr.core import ReactiveModule
+        from reactivity.hmr.core import ReactiveModule, ReactiveModuleFinder
 
         load = _computation(module)
         recompute = load.recompute
@@ -275,7 +284,11 @@ class _Target(Loader):
             self.path = path
             ReactiveModule.instances[path] = module
             try:
-                recompute()
+                with ExitStack() as stack:
+                    # A saved spec can first run between sessions. Capture file reads without starting a watcher.
+                    if not _finders:
+                        _scoped_filter(stack, ReactiveModuleFinder)
+                    recompute()
             except BaseException:
                 if self.record is _record_host:  # Lazy loads can bypass exec_module.
                     _dispose(module)
@@ -447,14 +460,9 @@ async def mcp_server(target: str):
     async with AsyncExitStack() as stack:
         if not _finders:
             _resume_hosts()
-        filters = getattr(fs, "_filters", [])
-        filter_count = len(filters)
-        reloader = Reloader(".")
+        reloader = _scoped_filter(stack, Reloader)
         _finders.add(finder := sys.meta_path[0])  # AsyncReloader leaves its finder installed on exit.
         stack.callback(_unwatch, finder)
-        # hmr >= 0.7.3 also appends a filesystem filter that retains the finder.
-        if len(filters) == filter_count + 1:
-            stack.callback(filters.remove, filters[filter_count])
         reloader.error_filter.exclude_filenames.add(__file__)
 
         # Reuse the target while letting Python bind the alias on its parent package.
