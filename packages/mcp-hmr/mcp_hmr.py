@@ -212,6 +212,9 @@ def _resume_hosts():
     dirty = set()
     for entry, paused in _hosts.items():
         host = entry.source
+        # The two ends of a re-export can resume at different server startups.
+        for dep in _computation(host).dependencies if paused is None else paused[1]:
+            readers.setdefault(dep, []).append(entry)
         if paused is None or sys.modules.get(host.__name__) is not host:
             continue
         pending, dependencies = paused
@@ -220,7 +223,6 @@ def _resume_hosts():
         with HMR_CONTEXT.leaf.enter(load):
             for dep in dependencies:
                 dep.track()
-                readers.setdefault(dep, []).append(load)
         # Re-import on demand if a module or one of its exported names was retired.
         if pending or not _retired.isdisjoint(dependencies) or any(type(v) is type(host) and v in _retired for v in vars(host).values()):
             dirty.add(load)
@@ -229,7 +231,11 @@ def _resume_hosts():
         load = dirty.pop()
         load.dirty = True
         for name in load.subscribers:
-            dirty.update(reader for reader in readers.get(name, ()) if not reader.dirty)
+            for entry in readers.get(name, ()):
+                if (paused := _hosts[entry]) is not None:
+                    _hosts[entry] = True, paused[1]  # Keep the reload pending until the host restores it.
+                elif not (reader := _computation(entry.source)).dirty:
+                    dirty.add(reader)
 
 
 def _retire(source):
@@ -256,14 +262,18 @@ def _unload(name, entry):
         del sys.modules[name]
     parent, _, child = name.rpartition(".")
     package = sys.modules.get(parent)
-    # Reading a lazy replacement package at shutdown would run its initializer.
-    if type(package) in (ModuleType, ReactiveModule) and (namespace := vars(package)).get(child) is source:
+    # Bypass lazy package lookups, but still clear stale children on ModuleType subclasses.
+    if not issubclass(type(package), ModuleType):
+        return
+    reactive = type(package) is ReactiveModule
+    namespace = vars(package) if reactive else vars(ModuleType)["__dict__"].__get__(package)
+    if namespace.get(child) is source:
         # A host can evict or replace a child without updating the parent package.
         if (replacement := sys.modules.get(name)) is not None:
             namespace[child] = replacement
             return
         del namespace[child]
-        if isinstance(package, ReactiveModule):
+        if reactive:
             # Clearing the signal through normal deletion can reimport a file during teardown.
             package._ReactiveModule__namespace_proxy._keys[child]._value = False  # type: ignore  # noqa: SLF001
 
