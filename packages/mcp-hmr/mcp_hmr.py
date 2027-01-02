@@ -238,6 +238,8 @@ def _retire(source):
 
 
 def _unload(name, entry):
+    from types import ModuleType
+
     from reactivity.hmr.core import ReactiveModule
 
     source = entry.source
@@ -254,7 +256,8 @@ def _unload(name, entry):
         del sys.modules[name]
     parent, _, child = name.rpartition(".")
     package = sys.modules.get(parent)
-    if isinstance(namespace := getattr(package, "__dict__", None), dict) and namespace.get(child) is source:
+    # Reading a lazy replacement package at shutdown would run its initializer.
+    if type(package) in (ModuleType, ReactiveModule) and (namespace := vars(package)).get(child) is source:
         # A host can evict or replace a child without updating the parent package.
         if (replacement := sys.modules.get(name)) is not None:
             namespace[child] = replacement
