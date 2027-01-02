@@ -392,11 +392,15 @@ class _Target(Loader):
     def acquire(self):
         # Changing a helper's __file__ before successful startup can redirect a running tool.
         source, path = self.source, self.path
-        if source is not None and source.__file__ != str(path) and (known := _import_of(source)):
+        if source is not None and source.__file__ != str(path) and _import_of(source):
             # on_dispose resolves __file__ from module globals.
             object.__setattr__(source, "_ReactiveModule__file", path)
             object.__setattr__(source, "__file__", str(path))
-            vars(source)["__file__"] = known.spec.origin = str(path)
+            # Pin this module without redirecting future loads from the host's saved spec.
+            self.spec = copy(self.spec)
+            self.spec.origin = str(path)
+            object.__setattr__(source, "__spec__", self.spec)
+            vars(source).update(__file__=str(path), __spec__=self.spec)
         self.users += 1
 
     def release(self):
