@@ -210,10 +210,11 @@ def _resume_hosts():
 
     readers = {}
     dirty = set()
-    for entry, (pending, dependencies) in _hosts.items():
+    for entry, paused in _hosts.items():
         host = entry.source
-        if sys.modules.get(host.__name__) is not host:
+        if paused is None or sys.modules.get(host.__name__) is not host:
             continue
+        pending, dependencies = paused
         _hosts[entry] = None  # Only pause hosts that actually resumed.
         load = _computation(host)
         with HMR_CONTEXT.leaf.enter(load):
@@ -539,8 +540,7 @@ async def mcp_server(target: str):
             finder = sys.meta_path[0]  # AsyncReloader leaves its finder installed on exit.
         _finders[finder] = root
         stack.callback(_unwatch, finder)
-        if len(_finders) == 1:
-            _resume_hosts()
+        _resume_hosts()
         reloader.error_filter.exclude_filenames.add(__file__)
 
         # Reuse the target while letting Python bind the alias on its parent package.
