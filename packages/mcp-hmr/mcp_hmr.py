@@ -167,6 +167,23 @@ def _scoped_filter(stack, factory, *args):
     return instance
 
 
+def _watch_saved_imports(stack, root):
+    from reactivity.hmr.core import ReactiveModuleFinder
+
+    class Finder(ReactiveModuleFinder):
+        def find_spec(self, *args, **kwargs):
+            spec = super().find_spec(*args, **kwargs)
+            if spec and spec.origin:
+                spec.loader = _Target(Path(spec.origin), spec, None, _record_host, root=root)
+            return spec
+
+    # A nested import can itself become a future target. Keep its cached module reactive.
+    finder = _scoped_filter(stack, Finder, (root,))
+    sys.meta_path.insert(0, finder)
+    _finders[finder] = root
+    stack.callback(_unwatch, finder)
+
+
 def _resume_hosts():
     from reactivity.hmr.core import HMR_CONTEXT
 
@@ -271,7 +288,7 @@ class _Target(Loader):
         return self.active is not None and self.active()
 
     def watch(self, module):
-        from reactivity.hmr.core import ReactiveModule, ReactiveModuleFinder
+        from reactivity.hmr.core import ReactiveModule
 
         load = _computation(module)
         recompute = load.recompute
@@ -290,7 +307,7 @@ class _Target(Loader):
                 with ExitStack() as stack:
                     # A saved spec can first run after the host changes directories or starts watching another project.
                     if self.root is not None and self.root not in _finders.values():
-                        _scoped_filter(stack, ReactiveModuleFinder, (self.root,))
+                        _watch_saved_imports(stack, self.root)
                     recompute()
             except BaseException:
                 if self.record is _record_host:  # Lazy loads can bypass exec_module.
