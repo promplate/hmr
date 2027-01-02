@@ -123,6 +123,8 @@ def _proxy():
 _targets: list["_Target"] = []
 _imports: list[tuple[str, "_Target"]] = []
 _finders = set()
+_hosts = WeakSet()
+_retired = WeakKeyDictionary()
 
 
 def _computation(module):
@@ -156,7 +158,9 @@ def _unload(name, entry):
     if entry.loader is not None:
         _dispose(source)
         if not entry.shared:
-            return  # The host owns the binding, even when a tool reads the module.
+            if sys.modules.get(name) is source:
+                _hosts.add(source)
+            return
     if sys.modules.get(name) is source:
         del sys.modules[name]
     parent, _, child = name.rpartition(".")
@@ -270,6 +274,11 @@ class _Target(Loader):
             object.__setattr__(source, "_ReactiveModule__file", path)
             object.__setattr__(source, "__file__", str(path))
             vars(source)["__file__"] = known.spec.origin = str(path)
+        # A retained host plugin can still refer to the previous run's target.
+        for host in _hosts:
+            for key, value in tuple(vars(host).items()):
+                if type(value) is type(source) and _retired.get(value) == (path, self.spec.parent):
+                    setattr(host, key, source)
         self.users += 1
 
     def release(self):
@@ -279,6 +288,7 @@ class _Target(Loader):
 
     def close(self):
         _targets.remove(self)
+        _retired[self.source] = (self.path, self.spec.parent)
         if self.previous is not None:
             _dispose(self.source)
             if sys.modules.get(key := str(self.path)) is self.source:
@@ -304,6 +314,8 @@ def _unwatch(finder):
     if not _finders:
         for target in tuple(_targets):
             target.close()
+        for host in _hosts:
+            _dispose(host)
         _clear_imports(_imports)
         _imports = []
 
@@ -378,6 +390,11 @@ async def mcp_server(target: str):
             call_post_reload_hooks()
 
     async with AsyncExitStack() as stack:
+        if not _finders:
+            # A host-owned module may be imported from cache without visiting the finder again.
+            for host in _hosts:
+                with HMR_CONTEXT.enter(_computation(host)):
+                    fs.track(host._ReactiveModule__file.resolve())  # noqa: SLF001
         filters = getattr(fs, "_filters", [])
         filter_count = len(filters)
         reloader = Reloader(".")
