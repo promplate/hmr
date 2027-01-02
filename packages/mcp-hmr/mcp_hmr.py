@@ -194,7 +194,11 @@ def _clear_imports(imports):
 
 def _record_host(item):
     # A host can first read a lazy plugin after the original watcher has stopped.
-    if _finders:
+    _, entry = item
+    entry.shared = False
+    if entry.loader is not None and entry.cached is None:  # A server spec can become a lazy host import.
+        entry.record = _record_host
+    elif _finders:
         _imports.append(item)
     else:
         _unload(*item)
@@ -272,13 +276,9 @@ class _Target(Loader):
         if locations is not None and package_dir:
             entry.source.__path__[:] = locations[:] = [package_dir]
         # LazyLoader can load the reactive namespace without calling our exec_module.
-        if isinstance(spec.loader, LazyLoader):
-            if self.shared:
-                self.record((spec.name, entry))
-                entry.record = None
-            else:
-                # Disposing an unread plugin clears the flag that triggers its first load.
-                entry.record = _record_host
+        if self.shared and isinstance(spec.loader, LazyLoader):
+            entry.record = None
+            self.record((spec.name, entry))
         return entry.source
 
     def exec_module(self, module):
@@ -417,6 +417,8 @@ async def mcp_server(target: str):
             for host, dependencies in _hosts.items():
                 load = _computation(host)
                 with HMR_CONTEXT.enter(load):
+                    if not dependencies:  # A lazy module can first run between watch sessions.
+                        fs.track(host._ReactiveModule__file.resolve())  # noqa: SLF001
                     for dep in dependencies:
                         dep.track()
                 # Re-import on demand if a module or one of its exported names was retired.
@@ -448,13 +450,12 @@ async def mcp_server(target: str):
                 shared = imports is not _imports or _from_server()
 
                 def record(item):
-                    if owner() in _finders or (shared and imports is _imports):
+                    if owner() in _finders or imports is _imports:
                         imports.append(item)
-                    elif item[1] in _targets:
-                        # A spec from a previous run may alias a current target.
-                        _imports.append(item)
+                    else:
+                        _record_host(item)
 
-                spec.loader = _Target(file, spec, None, record)
+                spec.loader = _Target(file, spec, None, record if shared else _record_host)
                 spec.loader.shared = shared
             return spec
 
