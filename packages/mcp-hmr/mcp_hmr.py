@@ -154,6 +154,33 @@ def _pause(host):
     _dispose(host)
 
 
+def _resume_hosts():
+    from reactivity.hmr import fs
+    from reactivity.hmr.core import HMR_CONTEXT
+
+    readers = {}
+    dirty = set()
+    for host, dependencies in _hosts.items():
+        if sys.modules.get(host.__name__) is not host:
+            continue
+        load = _computation(host)
+        with HMR_CONTEXT.enter(load):
+            # A module loaded between sessions can have dependencies but no file subscription.
+            fs.track(host._ReactiveModule__file.resolve())  # noqa: SLF001
+            for dep in dependencies:
+                dep.track()
+                readers.setdefault(dep, []).append(load)
+        # Re-import on demand if a module or one of its exported names was retired.
+        if not _retired.isdisjoint(dependencies) or any(type(v) is type(host) and v in _retired for v in vars(host).values()):
+            dirty.add(load)
+    # Follow re-exports through other cached host modules, regardless of import order.
+    while dirty:
+        load = dirty.pop()
+        load.dirty = True
+        for name in load.subscribers:
+            dirty.update(reader for reader in readers.get(name, ()) if not reader.dirty)
+
+
 def _retire(source):
     _retired.add(source)
     _retired.update(_computation(source).subscribers)
@@ -195,13 +222,13 @@ def _clear_imports(imports):
 def _record_host(item):
     # A host can first read a lazy plugin after the original watcher has stopped.
     _, entry = item
-    entry.shared = False
     if entry.loader is not None and entry.cached is None:  # A server spec can become a lazy host import.
         entry.record = _record_host
     elif _finders:
         _imports.append(item)
     else:
-        _unload(*item)
+        # A host can cache the module after exec_module returns.
+        _pause(entry.source)
 
 
 class _FileSpec(ModuleSpec):
@@ -214,17 +241,22 @@ class _FileSpec(ModuleSpec):
 class _Target(Loader):
     # Only alias running targets. Ordinary imports can share a file but have different packages.
     users = 0
-    shared = False
     cached: bool | None = None
     previous: dict | None = None
 
-    def __init__(self, path, spec, source, record):
+    def __init__(self, path, spec, source, record, active=None):
+        self.active = active
         self.path = path
         self.source = source
         self.record = record
         self.spec = spec
         self.loader = spec.loader if source is None else None
         self.aliases = WeakKeyDictionary()
+
+    @property
+    def shared(self):
+        # A saved server spec can outlive the session that discovered it.
+        return self.active is not None and self.active()
 
     def watch(self, module):
         from reactivity.hmr.core import ReactiveModule
@@ -276,7 +308,7 @@ class _Target(Loader):
         if locations is not None and package_dir:
             entry.source.__path__[:] = locations[:] = [package_dir]
         # LazyLoader can load the reactive namespace without calling our exec_module.
-        if self.shared and isinstance(spec.loader, LazyLoader):
+        if isinstance(spec.loader, LazyLoader):
             entry.record = None
             self.record((spec.name, entry))
         return entry.source
@@ -414,16 +446,7 @@ async def mcp_server(target: str):
 
     async with AsyncExitStack() as stack:
         if not _finders:
-            for host, dependencies in _hosts.items():
-                load = _computation(host)
-                with HMR_CONTEXT.enter(load):
-                    if not dependencies:  # A lazy module can first run between watch sessions.
-                        fs.track(host._ReactiveModule__file.resolve())  # noqa: SLF001
-                    for dep in dependencies:
-                        dep.track()
-                # Re-import on demand if a module or one of its exported names was retired.
-                if not _retired.isdisjoint(dependencies) or any(type(v) is type(host) and v in _retired for v in vars(host).values()):
-                    load.dirty = True
+            _resume_hosts()
         filters = getattr(fs, "_filters", [])
         filter_count = len(filters)
         reloader = Reloader(".")
@@ -449,14 +472,16 @@ async def mcp_server(target: str):
                     spec.origin = str(file.resolve())
                 shared = imports is not _imports or _from_server()
 
+                def active():
+                    return owner() in _finders or imports is _imports
+
                 def record(item):
-                    if owner() in _finders or imports is _imports:
+                    if active():
                         imports.append(item)
                     else:
                         _record_host(item)
 
-                spec.loader = _Target(file, spec, None, record if shared else _record_host)
-                spec.loader.shared = shared
+                spec.loader = _Target(file, spec, None, record, active) if shared else _Target(file, spec, None, _record_host)
             return spec
 
         finder.find_spec = resolve
