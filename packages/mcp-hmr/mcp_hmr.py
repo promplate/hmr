@@ -123,8 +123,8 @@ def _proxy():
 _targets: list["_Target"] = []
 _imports: list[tuple[str, "_Target"]] = []
 _finders = set()
-_hosts = WeakSet()
-_retired = WeakKeyDictionary()
+_hosts = WeakKeyDictionary()
+_retired = WeakSet()
 
 
 def _computation(module):
@@ -148,6 +148,17 @@ def _import_of(source):
     return next((entry for _, entry in reversed(_imports) if entry.loader is not None and entry.source is source), None)
 
 
+def _pause(host):
+    # Preserve the reactive graph without keeping the watcher subscribed between runs.
+    _hosts[host] = tuple(_computation(host).dependencies)
+    _dispose(host)
+
+
+def _retire(source):
+    _retired.add(source)
+    _retired.update(_computation(source).subscribers)
+
+
 def _unload(name, entry):
     from reactivity.hmr.core import ReactiveModule
 
@@ -156,11 +167,11 @@ def _unload(name, entry):
         return
     # Failed imports and replacements can remove the original module before cleanup.
     if entry.loader is not None:
-        _dispose(source)
-        if not entry.shared:
-            if sys.modules.get(name) is source:
-                _hosts.add(source)
+        if not entry.shared and sys.modules.get(name) is source:
+            _pause(source)
             return
+        _retire(source)
+        _dispose(source)
     if sys.modules.get(name) is source:
         del sys.modules[name]
     parent, _, child = name.rpartition(".")
@@ -291,11 +302,6 @@ class _Target(Loader):
             object.__setattr__(source, "_ReactiveModule__file", path)
             object.__setattr__(source, "__file__", str(path))
             vars(source)["__file__"] = known.spec.origin = str(path)
-        # A retained host plugin can still refer to the previous run's target.
-        for host in _hosts:
-            for key, value in tuple(vars(host).items()):
-                if type(value) is type(source) and _retired.get(value) == (path, self.spec.parent):
-                    setattr(host, key, source)
         self.users += 1
 
     def release(self):
@@ -305,7 +311,7 @@ class _Target(Loader):
 
     def close(self):
         _targets.remove(self)
-        _retired[self.source] = (self.path, self.spec.parent)
+        _retire(self.source)
         if self.previous is not None:
             _dispose(self.source)
             if sys.modules.get(key := str(self.path)) is self.source:
@@ -332,7 +338,7 @@ def _unwatch(finder):
         for target in tuple(_targets):
             target.close()
         for host in _hosts:
-            _dispose(host)
+            _pause(host)
         _clear_imports(_imports)
         _imports = []
 
@@ -408,10 +414,14 @@ async def mcp_server(target: str):
 
     async with AsyncExitStack() as stack:
         if not _finders:
-            # A host-owned module may be imported from cache without visiting the finder again.
-            for host in _hosts:
-                with HMR_CONTEXT.enter(_computation(host)):
-                    fs.track(host._ReactiveModule__file.resolve())  # noqa: SLF001
+            for host, dependencies in _hosts.items():
+                load = _computation(host)
+                with HMR_CONTEXT.enter(load):
+                    for dep in dependencies:
+                        dep.track()
+                # Re-import on demand if a module or one of its exported names was retired.
+                if not _retired.isdisjoint(dependencies) or any(type(v) is type(host) and v in _retired for v in vars(host).values()):
+                    load.dirty = True
         filters = getattr(fs, "_filters", [])
         filter_count = len(filters)
         reloader = Reloader(".")
