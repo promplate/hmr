@@ -181,6 +181,14 @@ def _clear_imports(imports):
         _unload(*imports.pop())
 
 
+def _record_host(item):
+    # A host can first read a lazy plugin after the original watcher has stopped.
+    if _finders:
+        _imports.append(item)
+    else:
+        _unload(*item)
+
+
 class _FileSpec(ModuleSpec):
     # The unique cache key is a path. Its dots don't denote a Python package.
     @property
@@ -219,7 +227,12 @@ class _Target(Loader):
                 del ReactiveModule.instances[self.path]
             self.path = path
             ReactiveModule.instances[path] = module
-            recompute()
+            try:
+                recompute()
+            except BaseException:
+                if self.record is _record_host:  # Lazy loads can bypass exec_module.
+                    _dispose(module)
+                raise
             if self.record is not None:
                 self.record((self.spec.name, self))
                 self.record = None
@@ -249,8 +262,12 @@ class _Target(Loader):
             entry.source.__path__[:] = locations[:] = [package_dir]
         # LazyLoader can load the reactive namespace without calling our exec_module.
         if isinstance(spec.loader, LazyLoader):
-            self.record((spec.name, entry))
-            entry.record = None
+            if self.shared:
+                self.record((spec.name, entry))
+                entry.record = None
+            else:
+                # Disposing an unread plugin clears the flag that triggers its first load.
+                entry.record = _record_host
         return entry.source
 
     def exec_module(self, module):
