@@ -390,11 +390,12 @@ async def mcp_server(target: str):
         owner = ref(finder)
 
         def resolve(fullname, path, target=None):
-            if _host_import.get():
-                return None
             spec = find(fullname, path, target)
             if spec and spec.origin:
                 file = Path(spec.origin)
+                # Host plugins can import a running target too. Reuse its alias before falling back to Python.
+                if _host_import.get() and not _target(file.resolve(), spec.parent):
+                    return None
                 if fullname == module:
                     if spec.submodule_search_locations is not None:
                         spec.submodule_search_locations[:] = [str(file.parent.resolve())]
@@ -403,7 +404,7 @@ async def mcp_server(target: str):
                 shared = imports is not _imports or bool(HMR_CONTEXT.current_computations) or _current_context.get() is not None
 
                 def record(item):
-                    if _host_import.get():
+                    if _host_import.get() and item[1] not in _targets:
                         # Ordinary host imports must retain their identity after shutdown.
                         _dispose(item[1].source)
                     elif owner() in _finders or (shared and imports is _imports):
