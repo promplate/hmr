@@ -8,6 +8,7 @@ from importlib.machinery import ModuleSpec
 from importlib.util import LazyLoader, find_spec, module_from_spec
 from inspect import currentframe, signature
 from pathlib import Path
+from threading import RLock, get_ident
 from weakref import WeakKeyDictionary, WeakSet, ref
 
 __version__ = "0.0.3.5"
@@ -123,6 +124,8 @@ def _proxy():
 _targets: list["_Target"] = []
 _imports: list[tuple[str, "_Target"]] = []
 _finders = {}
+_finder_lock = RLock()
+_saved_imports = set()
 _hosts = WeakKeyDictionary()
 _retired = WeakSet()
 
@@ -145,14 +148,18 @@ def _target(path, package):
 
 
 def _import_of(source):
-    return next((entry for _, entry in reversed(_imports) if entry.loader is not None and entry.source is source), None)
+    for _, entry in reversed(_imports):
+        if entry.loader is not None and entry.source is source:
+            return entry
+    # A cached host import keeps the path it loaded even if its symlink has since changed.
+    return next((entry for entry in _hosts if entry.source is source), None)
 
 
-def _pause(host):
+def _pause(entry):
     # Preserve the reactive graph without keeping the watcher subscribed between runs.
-    load = _computation(host)
-    _hosts[host] = load.dirty, tuple(load.dependencies)
-    _dispose(host)
+    load = _computation(entry.source)
+    _hosts[entry] = load.dirty, tuple(load.dependencies)
+    _dispose(entry.source)
 
 
 def _scoped_filter(stack, factory, *args):
@@ -163,12 +170,23 @@ def _scoped_filter(stack, factory, *args):
     count = len(filters)
     instance = factory(*args)
     if len(filters) == count + 1:
-        stack.callback(filters.remove, filters[count])
+        added = filters[count]
+
+        def remove():
+            with _finder_lock:
+                filters.remove(added)
+
+        stack.callback(remove)
     return instance
 
 
 def _watch_saved_imports(stack, root):
     from reactivity.hmr.core import ReactiveModuleFinder
+
+    # Share the finder across nested imports on this thread without counting it as a server.
+    key = get_ident(), root
+    if key in _saved_imports:
+        return
 
     class Finder(ReactiveModuleFinder):
         def find_spec(self, *args, **kwargs):
@@ -178,10 +196,13 @@ def _watch_saved_imports(stack, root):
             return spec
 
     # A nested import can itself become a future target. Keep its cached module reactive.
-    finder = _scoped_filter(stack, Finder, (root,))
-    sys.meta_path.insert(0, finder)
-    _finders[finder] = root
-    stack.callback(_unwatch, finder)
+    # Serialize installation with other changes to the filter list and sys.meta_path.
+    with _finder_lock:
+        finder = _scoped_filter(stack, Finder, (root,))
+        sys.meta_path.insert(0, finder)
+    _saved_imports.add(key)
+    stack.callback(_saved_imports.remove, key)
+    stack.callback(sys.meta_path.remove, finder)
 
 
 def _resume_hosts():
@@ -189,12 +210,13 @@ def _resume_hosts():
 
     readers = {}
     dirty = set()
-    for host, (pending, dependencies) in _hosts.items():
+    for entry, (pending, dependencies) in _hosts.items():
+        host = entry.source
         if sys.modules.get(host.__name__) is not host:
             continue
-        _hosts[host] = None  # Only pause hosts that actually resumed.
+        _hosts[entry] = None  # Only pause hosts that actually resumed.
         load = _computation(host)
-        with HMR_CONTEXT.enter(load):
+        with HMR_CONTEXT.leaf.enter(load):
             for dep in dependencies:
                 dep.track()
                 readers.setdefault(dep, []).append(load)
@@ -223,7 +245,7 @@ def _unload(name, entry):
     # Failed imports and replacements can remove the original module before cleanup.
     if entry.loader is not None:
         if not entry.shared and sys.modules.get(name) is source:
-            _pause(source)
+            _pause(entry)
             return
         _retire(source)
         _dispose(source)
@@ -256,7 +278,7 @@ def _record_host(item):
         _imports.append(item)
     else:
         # A host can cache the module after exec_module returns.
-        _pause(entry.source)
+        _pause(entry)
 
 
 class _FileSpec(ModuleSpec):
@@ -288,7 +310,8 @@ class _Target(Loader):
         return self.active is not None and self.active()
 
     def watch(self, module):
-        from reactivity.hmr.core import ReactiveModule
+        from reactivity.hmr import fs
+        from reactivity.hmr.core import HMR_CONTEXT, ReactiveModule
 
         load = _computation(module)
         recompute = load.recompute
@@ -309,6 +332,13 @@ class _Target(Loader):
                     if self.root is not None and self.root not in _finders.values():
                         _watch_saved_imports(stack, self.root)
                     recompute()
+                    # The hmr 0.7.0 audit hook only checks the root computation stack.
+                    if not hasattr(fs, "_filters") and HMR_CONTEXT.leaf is not HMR_CONTEXT:
+                        dependencies = tuple(load.dependencies)
+                        with HMR_CONTEXT.leaf.enter(load):
+                            fs.track(path)
+                            for dep in dependencies:
+                                dep.track()
             except BaseException:
                 if self.record is _record_host:  # Lazy loads can bypass exec_module.
                     _dispose(module)
@@ -402,9 +432,9 @@ def _unwatch(finder):
     if not _finders:
         for target in tuple(_targets):
             target.close()
-        for host, paused in _hosts.items():
+        for entry, paused in _hosts.items():
             if paused is None:
-                _pause(host)
+                _pause(entry)
         _clear_imports(_imports)
         _imports = []
 
@@ -480,8 +510,9 @@ async def mcp_server(target: str):
 
     async with AsyncExitStack() as stack:
         root = str(Path.cwd())
-        reloader = _scoped_filter(stack, Reloader, ".")
-        finder = sys.meta_path[0]  # AsyncReloader leaves its finder installed on exit.
+        with _finder_lock:
+            reloader = _scoped_filter(stack, Reloader, ".")
+            finder = sys.meta_path[0]  # AsyncReloader leaves its finder installed on exit.
         _finders[finder] = root
         stack.callback(_unwatch, finder)
         if len(_finders) == 1:
