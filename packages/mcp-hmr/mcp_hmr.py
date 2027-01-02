@@ -1,13 +1,12 @@
 import sys
 from asyncio import TaskGroup, gather
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, nullcontext
-from contextvars import ContextVar
 from copy import copy
 from importlib import import_module
 from importlib.abc import Loader
 from importlib.machinery import ModuleSpec
 from importlib.util import LazyLoader, find_spec, module_from_spec
-from inspect import signature
+from inspect import currentframe, signature
 from pathlib import Path
 from weakref import WeakKeyDictionary, WeakSet, ref
 
@@ -124,7 +123,6 @@ def _proxy():
 _targets: list["_Target"] = []
 _imports: list[tuple[str, "_Target"]] = []
 _finders = set()
-_host_import = ContextVar("host_import", default=False)
 
 
 def _computation(module):
@@ -157,6 +155,8 @@ def _unload(name, entry):
     # Failed imports and replacements can remove the original module before cleanup.
     if entry.loader is not None:
         _dispose(source)
+        if not entry.shared:
+            return  # The host owns the binding, even when a tool reads the module.
     if sys.modules.get(name) is source:
         del sys.modules[name]
     parent, _, child = name.rpartition(".")
@@ -255,18 +255,12 @@ class _Target(Loader):
             return
 
         assert self.loader is not None
-        # importlib sets _initializing for ordinary imports. Keep the host's dependencies out of HMR too.
-        host = not self.shared and getattr(self.spec, "_initializing", False) and not any(target.path == self.path for target in _targets)
-        token = _host_import.set(True) if host else None
         try:
             self.loader.exec_module(module)
         except BaseException:
             # A retry can replace this entry before the last server exits.
             _dispose(module)
             raise
-        finally:
-            if token is not None:
-                _host_import.reset(token)
 
     def acquire(self):
         # Changing a helper's __file__ before successful startup can redirect a running tool.
@@ -290,6 +284,17 @@ class _Target(Loader):
             if sys.modules.get(key := str(self.path)) is self.source:
                 del sys.modules[key]
                 sys.modules.update(self.previous)
+
+
+def _from_server():
+    # Executor threads don't inherit request context, and unrelated FastMCP apps have their own.
+    frame = currentframe()
+    while frame:
+        spec = frame.f_globals.get("__spec__")
+        if isinstance(spec, _FileSpec) or (isinstance(spec, ModuleSpec) and isinstance(spec.loader, _Target) and spec.loader.shared):
+            return True
+        frame = frame.f_back
+    return False
 
 
 def _unwatch(finder):
@@ -338,7 +343,6 @@ def _load(module, rollback):
 
 @asynccontextmanager
 async def mcp_server(target: str):
-    from fastmcp.server.context import _current_context
     from reactivity.hmr import fs
     from reactivity.hmr.core import HMR_CONTEXT, AsyncReloader
     from reactivity.hmr.hooks import call_post_reload_hooks, call_pre_reload_hooks
@@ -367,7 +371,7 @@ async def mcp_server(target: str):
                 # A dependency used only inside tools has no active effect to pull its updates.
                 # Several imports can share a path, and a host may have replaced one of them.
                 for name, entry in tuple(_imports):
-                    if entry.path not in files or sys.modules.get(name, None if entry.cached else entry.source) is not entry.source:
+                    if not entry.shared or entry.path not in files or sys.modules.get(name, None if entry.cached else entry.source) is not entry.source:
                         continue
                     if (load := _computation(entry.source)).dependencies:
                         load()
@@ -393,21 +397,14 @@ async def mcp_server(target: str):
             spec = find(fullname, path, target)
             if spec and spec.origin:
                 file = Path(spec.origin)
-                # Host plugins can import a running target too. Reuse its alias before falling back to Python.
-                if _host_import.get() and not _target(file.resolve(), spec.parent):
-                    return None
                 if fullname == module:
                     if spec.submodule_search_locations is not None:
                         spec.submodule_search_locations[:] = [str(file.parent.resolve())]
                     spec.origin = str(file.resolve())
-                # The active finder can belong to a different server than the importing tool.
-                shared = imports is not _imports or bool(HMR_CONTEXT.current_computations) or _current_context.get() is not None
+                shared = imports is not _imports or _from_server()
 
                 def record(item):
-                    if _host_import.get() and item[1] not in _targets:
-                        # Ordinary host imports must retain their identity after shutdown.
-                        _dispose(item[1].source)
-                    elif owner() in _finders or (shared and imports is _imports):
+                    if owner() in _finders or (shared and imports is _imports):
                         imports.append(item)
                     elif item[1] in _targets:
                         # A spec from a previous run may alias a current target.
