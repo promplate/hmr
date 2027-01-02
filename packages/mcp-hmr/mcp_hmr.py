@@ -357,7 +357,7 @@ async def mcp_server(target: str):
                 # A dependency used only inside tools has no active effect to pull its updates.
                 # Several imports can share a path, and a host may have replaced one of them.
                 for name, entry in tuple(_imports):
-                    if entry.path not in files or (entry.cached and sys.modules.get(name) is not entry.source):
+                    if entry.path not in files or sys.modules.get(name, None if entry.cached else entry.source) is not entry.source:
                         continue
                     if (load := _computation(entry.source)).dependencies:
                         load()
